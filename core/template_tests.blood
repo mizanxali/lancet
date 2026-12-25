@@ -1,0 +1,70 @@
+namespace core
+
+priv fn vars() -> Vec<core.Var> {
+    [
+        core.Var { name: "host", value: "request.test" },
+        core.Var { name: "host", value: "workspace.test" },
+        core.Var { name: "base_url", value: "https://{{host}}/v1" },
+        core.Var { name: "token", value: "s3cret", secret: true },
+        core.Var { name: "a", value: "{{b}}" },
+        core.Var { name: "b", value: "{{a}}" },
+    ]
+}
+
+priv fn fill(text: str) -> (str, Vec<str>) {
+    let r = core.Resolver.new(vars(), Map.new())
+    let out = r.fill(text)
+    (out, r.problems())
+}
+
+test "variables are filled in, nested and first match wins" {
+    let got = fill("{{ base_url }}/users?x={{host}}")
+    assert got.0 == "https://request.test/v1/users?x=request.test"
+    assert got.1.is_empty()
+}
+
+test "every missing variable is reported once" {
+    let got = fill("{{nope}}/{{nope}}/{{nada}}")
+    assert got.1.len() == 2
+    assert got.1[0] == "No variable is called \"nope\""
+}
+
+test "variables that refer to each other are refused with the loop" {
+    let got = fill("{{a}}")
+    assert got.1 == ["variables refer to each other in a circle: a -> b -> a"]
+}
+
+test "secrets are masked only when asked" {
+    let open = core.Resolver.new(vars(), Map.new())
+    assert open.fill("Bearer {{token}}") == "Bearer s3cret"
+    let masked = core.Resolver.new(vars(), Map.new(), true)
+    assert masked.fill("Bearer {{token}}") == "Bearer ${core.MASK}"
+}
+
+test "a response template asks for its value, then uses it" {
+    let text = r#"{{response("Log in", "$.token", "if_missing")}}"#
+    let first = core.Resolver.new([], Map.new())
+    assert first.fill(text) == ""
+    assert first.needed.len() == 1
+    let want = first.needed[0].clone()
+    assert want == core.Ref { request: "Log in", path: "$.token", refresh: .IfMissing }
+    let found: Map<str, str> = Map.new()
+    found.insert(want.key(), "abc")
+    let second = core.Resolver.new([], found)
+    assert second.fill("x-$text") == "x-abc"
+    assert second.is_clean()
+}
+
+test "literal braces, quotes holding braces and bad templates" {
+    assert fill(r"\{{host}}").0 == "{{host}}"
+    assert core.parse_template(r#"{{response("a}}b", "$")}}"#)? == [
+        core.Piece.Response(core.Ref { request: "a}}b", path: "$" })
+    ]
+    for bad in ["{{host", "{{}}", "{{uuid()}}", "{{response(Login)}}", r#"{{response("a", "$", "often")}}"#] {
+        assert fill(bad).1.len() == 1
+    }
+}
+
+test "text without templates is untouched" {
+    for t in ["", "{", "a { b } c", "{ {x} }", "é{ü"] { assert fill(t) == (t.clone(), []) }
+}

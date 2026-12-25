@@ -1,0 +1,105 @@
+namespace core
+
+priv fn send(r: core.Request, vars: Vec<core.Var>) -> core.Outgoing {
+    let resolver = core.Resolver.new(vars, Map.new())
+    let out = core.resolve(r, mut resolver)
+    assert resolver.is_clean()
+    out
+}
+
+priv fn header(o: core.Outgoing, name: str) -> str { core.find_pair(o.headers, name) ?? "" }
+
+test "query parameters are escaped and added to any already in the URL" {
+    let r = core.Request {
+        url: "{{base}}/find?a=1#top"
+        params: [core.Pair.of("q", "x & y"), core.Pair { name: "off", value: "1", enabled: false }, core.Pair.of("é", "")]
+    }
+    assert send(r, [core.Var { name: "base", value: "example.com" }]).url == "https://example.com/find?a=1&q=x%20%26%20y&%C3%A9="
+}
+
+test "a missing scheme becomes http for local hosts and https for others" {
+    for c in [
+        ("localhost:3000/a", "http://localhost:3000/a"),
+        ("127.0.0.1", "http://127.0.0.1"),
+        ("[::1]:80/", "http://[::1]:80/"),
+        ("api.test/a b", "https://api.test/a%20b"),
+        ("http://api.test/%20", "http://api.test/%20"),
+    ] { assert core.finish_url(c.0, .Http) == c.1 }
+    assert core.finish_url("localhost:1/ws", .WebSocket) == "ws://localhost:1/ws"
+    assert core.finish_url("https://a.test/ws", .WebSocket) == "wss://a.test/ws"
+}
+
+test "each kind of auth goes where it should" {
+    let r = core.Request { url: "a.test", auth: core.Auth { kind: .Basic, user: "ada", password: "pw" } }
+    assert header(send(r, []), "authorization") == "Basic YWRhOnB3"
+    r.auth.kind = .Bearer
+    r.auth.token = "{{t}}"
+    assert header(send(r, [core.Var { name: "t", value: "abc" }]), "Authorization") == "Bearer abc"
+    r.auth.kind = .ApiKey
+    r.auth.key_value = "k 1"
+    assert header(send(r, []), "x-api-key") == "k 1"
+    r.auth.key_in_query = true
+    assert send(r, []).url == "https://a.test?X-API-Key=k%201"
+}
+
+test "a header written by hand beats the one auth or the body would add" {
+    let r = core.Request {
+        url: "a.test"
+        headers: [core.Pair.of("content-type", "application/vnd.api+json"), core.Pair.of("AUTHORIZATION", "Custom")]
+        body: core.Body { kind: .Json, text: "{}" }
+        auth: core.Auth { kind: .Bearer, token: "t" }
+    }
+    let o = send(r, [])
+    assert o.headers.len() == 2 && header(o, "Authorization") == "Custom"
+}
+
+test "a masked basic password isn't leaked through base64" {
+    let r = core.Request { url: "a.test", auth: core.Auth { kind: .Basic, user: "ada", password: "{{p}}" } }
+    let resolver = core.Resolver.new([core.Var { name: "p", value: "hunter2", secret: true }], Map.new(), true)
+    assert header(core.resolve(r, mut resolver), "Authorization") == "Basic ${core.MASK}"
+}
+
+test "form bodies are encoded and skip what is switched off" {
+    let r = core.Request {
+        url: "a.test"
+        method: "POST"
+        body: core.Body { kind: .Form, form: [core.Pair.of("a b", "1&2"), core.Pair { name: "c", value: "3", enabled: false }, core.Pair.of("d", "é")] }
+    }
+    let o = send(r, [])
+    assert o.payload == .Text("a+b=1%262&d=%C3%A9")
+    assert header(o, "Content-Type") == "application/x-www-form-urlencoded"
+}
+
+test "multipart bodies hold fields and files" {
+    let r = core.Request {
+        url: "a.test"
+        body: core.Body { kind: .Multipart, parts: [
+            core.Part { name: "note", value: "hi" },
+            core.Part { name: "pic\"", value: "/tmp/a.png", is_file: true },
+        ] }
+    }
+    let payload = send(r, []).payload
+    assert payload.files() == ["/tmp/a.png"]
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("/tmp/a.png", [1, 2])
+    let want = std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n--B\r\nContent-Disposition: form-data; name=\"pic%22\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n")
+    want.push(1)
+    want.push(2)
+    for b in std.bytes.of_str("\r\n--B--\r\n") { want.push(b) }
+    assert payload.encode(files, "B") == want
+}
+
+test "GraphQL sends the query and variables as JSON" {
+    let r = core.Request {
+        url: "a.test/graphql"
+        protocol: .GraphQl
+        graphql: core.GraphQl { query: "query A { me }", variables: "{ \"id\": {{id}} }", operation: "A" }
+    }
+    let o = send(r, [core.Var { name: "id", value: "7" }])
+    assert o.method == "POST"
+    assert o.payload == .Text(r#"{"query":"query A { me }","operationName":"A","variables":{"id":7}}"#)
+    r.graphql.variables = "[1]"
+    let resolver = core.Resolver.new([], Map.new())
+    let _ = core.resolve(r, mut resolver)
+    assert resolver.errors == ["GraphQL variables should be a JSON object"]
+}

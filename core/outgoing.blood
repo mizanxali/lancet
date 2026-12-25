@@ -1,0 +1,274 @@
+/// Turning a request with its templates filled in into exactly what goes on the wire.
+namespace core
+
+pub const USER_AGENT: str = "lancet/0.1"
+const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+/// A body that may still need files read from disk.
+@derive(Eq, Show)
+pub enum Payload {
+    Empty
+    Text { text: str }
+    File { path: str }
+    Multipart { parts: Vec<core.Part> }
+}
+
+/// A fully resolved request.
+@derive(Eq, Show)
+pub struct Outgoing {
+    pub protocol: core.Protocol
+    pub method: str
+    pub url: str
+    pub headers: Vec<core.Pair>
+    pub payload: core.Payload
+    pub options: core.Options
+}
+
+/// Fills in every template in `r`. Check `resolver.problems()` before sending the result.
+pub fn resolve(r: core.Request, mut resolver: core.Resolver) -> core.Outgoing {
+    let url = finish_url(resolver.fill(r.url.trim()), r.protocol)
+    for p in r.params {
+        if p.enabled && !p.name.is_empty() {
+            let name = resolver.fill(p.name)
+            let value = resolver.fill(p.value)
+            url = with_param(url, name, value)
+        }
+    }
+    let headers: Vec<core.Pair> = []
+    for h in r.headers {
+        if h.enabled && !h.name.trim_view().is_empty() {
+            let name = resolver.fill(h.name)
+            headers.push(core.Pair { name: name.trim(), value: resolver.fill(h.value) })
+        }
+    }
+    match r.auth.kind {
+        .None => {}
+        .Basic => {
+            let pair = "${resolver.fill(r.auth.user)}:${resolver.fill(r.auth.password)}"
+            let shown = if pair.contains(core.MASK) { core.MASK.clone() } else { std.enc.base64_str(pair, .Standard) }
+            add_missing(mut headers, "Authorization", "Basic $shown")
+        }
+        .Bearer => add_missing(mut headers, "Authorization", "Bearer ${resolver.fill(r.auth.token)}")
+        .ApiKey => {
+            let name = resolver.fill(r.auth.key_name)
+            let value = resolver.fill(r.auth.key_value)
+            if r.auth.key_in_query { url = with_param(url, name, value) } else { add_missing(mut headers, name, value) }
+        }
+    }
+    let payload: core.Payload = .Empty
+    let method = r.method.trim()
+    if r.protocol is .GraphQl {
+        method = "POST"
+        let variables = resolver.fill(r.graphql.variables)
+        let query = resolver.fill(r.graphql.query)
+        payload = .Text(graphql_body(query, variables, r.graphql.operation, mut resolver.errors))
+        add_missing(mut headers, "Content-Type", "application/json")
+        add_missing(mut headers, "Accept", "application/json")
+    } else if r.protocol is .WebSocket {
+        method = "GET"
+    } else {
+        payload = resolve_body(r.body, mut resolver, mut headers)
+    }
+    if r.protocol is .Sse { add_missing(mut headers, "Accept", "text/event-stream") }
+    core.Outgoing { protocol: r.protocol, method, url, headers, payload, options: r.options }
+}
+
+priv fn resolve_body(b: core.Body, mut resolver: core.Resolver, mut headers: Vec<core.Pair>) -> core.Payload {
+    match b.kind {
+        .None => .Empty
+        .Json => {
+            add_missing(mut headers, "Content-Type", "application/json")
+            .Text(resolver.fill(b.text))
+        }
+        .Text => {
+            add_missing(mut headers, "Content-Type", "text/plain; charset=utf-8")
+            .Text(resolver.fill(b.text))
+        }
+        .Form => {
+            add_missing(mut headers, "Content-Type", FORM_TYPE)
+            let out: str = ""
+            for p in b.form {
+                if !p.enabled || p.name.is_empty() { continue }
+                if !out.is_empty() { out.push("&") }
+                std.url.encode_form(mut out, resolver.fill(p.name))
+                out.push("=")
+                std.url.encode_form(mut out, resolver.fill(p.value))
+            }
+            .Text(move out)
+        }
+        .Multipart => {
+            let parts: Vec<core.Part> = []
+            for p in b.parts {
+                if !p.enabled || p.name.is_empty() { continue }
+                parts.push(core.Part { name: resolver.fill(p.name), value: resolver.fill(p.value), is_file: p.is_file })
+            }
+            .Multipart(move parts)
+        }
+        .File => {
+            let path = resolver.fill(b.file).trim()
+            if path.is_empty() { core.push_unique(mut resolver.errors, "choose a file to send as the body") }
+            add_missing(mut headers, "Content-Type", content_type_for(path))
+            .File(move path)
+        }
+    }
+}
+
+/// Adds a header unless one with that name is there already.
+pub fn add_missing(mut headers: Vec<core.Pair>, name: str, value: str) {
+    if core.find_pair(headers, name) is .None { headers.push(core.Pair.of(name, value)) }
+}
+
+/// Adds a scheme when there is none (`http` for this machine, `https` for the rest), drops the
+/// fragment and escapes characters a URL can't hold. Existing escapes are left alone.
+pub fn finish_url(url: str, protocol: core.Protocol) -> str {
+    if url.is_empty() { return "" }
+    let text = url.clone()
+    if !text.contains("://") {
+        let secure = !is_local(host_of(text))
+        let scheme = if protocol is .WebSocket { if secure { "wss" } else { "ws" } } else if secure { "https" } else { "http" }
+        text = "$scheme://$text"
+    } else if protocol is .WebSocket {
+        if text.starts_with("https://") { text = "wss://${core.strip_scheme(text)}" }
+        if text.starts_with("http://") { text = "ws://${core.strip_scheme(text)}" }
+    }
+    let end = text.find("#") ?? text.len()
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = text.byte(i)
+        let ok = c > ' ' && c < 127 && c != '"' && c != '<' && c != '>' && c != '`' && c != '{' && c != '}' && c != '|' && c != '\\' && c != '^'
+        if ok { out.push_byte(c) } else { push_escape(mut out, c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, c: u8) {
+    let hex = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(hex.byte((c >> 4).to_u64()))
+    out.push_byte(hex.byte((c & 15).to_u64()))
+}
+
+/// The host in a URL, without its port. The scheme is optional.
+pub fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? 0)
+    let start: u64 = if url.contains("://") { from + 3 } else { 0 }
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let authority: view str = url[start..end]
+    let at: u64 = 0
+    for i in 0..authority.len() { if authority.byte(i) == '@' { at = i + 1 } }
+    let host: view str = authority[at..]
+    if host.starts_with("[") {
+        let close = host.find("]") ?? (host.len() - 1)
+        let inner: view str = host[1..close]
+        return inner.to_owned()
+    }
+    let colon = host.find(":") ?? host.len()
+    let name: view str = host[..colon]
+    name.to_owned()
+}
+
+/// Whether a host means this machine or one on the local network.
+pub fn is_local(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        || host == "::1" || host == "0.0.0.0" || host.starts_with("127.")
+        || host.starts_with("192.168.") || host.starts_with("10.")
+}
+
+pub fn with_param(url: str, name: str, value: str) -> str {
+    let out = url.clone()
+    out.push(if !url.contains("?") { "?" } else if url.ends_with("?") || url.ends_with("&") { "" } else { "&" })
+    std.enc.push_percent(mut out, name, .Component)
+    out.push("=")
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}
+
+/// The JSON a GraphQL server expects. Problems with the variables go to `errors`.
+pub fn graphql_body(query: str, variables: str, operation: str, mut errors: Vec<str>) -> str {
+    let out = "{\"query\":"
+    out.push(std.json.encode(query))
+    if !operation.trim_view().is_empty() {
+        out.push(",\"operationName\":")
+        out.push(std.json.encode(operation.trim()))
+    }
+    if !variables.trim_view().is_empty() {
+        try {
+            let v = std.json.Value.parse(variables)?
+            if !v.is_object() { core.push_unique(mut errors, "GraphQL variables should be a JSON object") }
+            out.push(",\"variables\":")
+            out.push(v.encode())
+        } catch {
+            bad => core.push_unique(mut errors, "GraphQL variables aren't valid JSON: ${bad.format_in(variables)}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// The paths a payload reads, so the caller can load them.
+pub fn Payload.files(p: core.Payload) -> Vec<str> {
+    match p {
+        .Empty | .Text(_) => []
+        .File(path) => [path.clone()]
+        .Multipart(parts) => {
+            let out: Vec<str> = []
+            for part in parts { if part.is_file { core.push_unique(mut out, part.value) } }
+            out
+        }
+    }
+}
+
+/// The bytes to send. `files` holds the contents of everything `Payload.files` named, and
+/// `boundary` separates the parts of a multipart body.
+pub fn Payload.encode(p: core.Payload, files: Map<str, Vec<u8>>, boundary: str) -> Vec<u8> {
+    match p {
+        .Empty => []
+        .Text(text) => std.bytes.of_str(text)
+        .File(path) => files.get_cloned(path) ?? []
+        .Multipart(parts) => {
+            let out = std.bytes.Bytes.new()
+            for part in parts {
+                out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${quote_name(part.name)}\"")
+                if part.is_file {
+                    out.push_str("; filename=\"${quote_name(file_name(part.value))}\"\r\nContent-Type: ${content_type_for(part.value)}\r\n\r\n")
+                    if files.get_view(part.value) is .Some(bytes) { out.push_bytes(bytes.view_of()) }
+                } else {
+                    out.push_str("\r\n\r\n")
+                    out.push_str(part.value)
+                }
+                out.push_str("\r\n")
+            }
+            out.push_str("--$boundary--\r\n")
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+}
+
+/// Escapes a field or file name the way browsers do.
+priv fn quote_name(name: str) -> str {
+    name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
+}
+
+pub fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let name: view str = path[from..]
+    name.to_owned()
+}
+
+const TYPES: [(str, str); 18] = [
+    (".json", "application/json"), (".xml", "application/xml"), (".txt", "text/plain"),
+    (".html", "text/html"), (".css", "text/css"), (".js", "text/javascript"),
+    (".csv", "text/csv"), (".md", "text/markdown"), (".png", "image/png"),
+    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"),
+    (".webp", "image/webp"), (".svg", "image/svg+xml"), (".pdf", "application/pdf"),
+    (".zip", "application/zip"), (".gz", "application/gzip"), (".mp4", "video/mp4"),
+]
+
+pub fn content_type_for(path: str) -> str {
+    for t in TYPES {
+        if path.len() >= t.0.len() && core.eq_ignore_case(path[path.len() - t.0.len()..], t.0) { return t.1.clone() }
+    }
+    "application/octet-stream"
+}

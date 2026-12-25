@@ -1,0 +1,221 @@
+/// `{{name}}` and `{{response("Login", "$.token")}}` templates: parsing and filling them in.
+namespace core
+
+/// When a `response(...)` template may send the request it reads from.
+@derive(Copy, Eq, Show)
+pub enum Refresh { Never, IfMissing, Always }
+
+/// A value read from another request's response.
+@derive(Eq, Show)
+pub struct Ref {
+    pub request: str
+    /// A JSON path starting with `$`, `header.<name>`, `status` or `body`.
+    pub path: str
+    pub refresh: core.Refresh = .Never
+}
+
+@derive(Eq, Show)
+pub enum Piece {
+    Text { text: str }
+    Var { name: str }
+    Response { source: core.Ref }
+}
+
+@derive(Eq, Show)
+pub struct TemplateError { pub at: u64, pub message: str }
+
+/// Splits `text` into literal text and templates. `\{{` is a literal `{{`.
+pub fn parse_template(text: str) -> Vec<core.Piece> fails { core.TemplateError } {
+    let out: Vec<core.Piece> = []
+    let plain: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("{{", at) ?? text.len()
+        if open == text.len() {
+            plain.push(text[at..])
+            break
+        }
+        if open > at && text.byte(open - 1) == '\\' {
+            plain.push(text[at..open - 1])
+            plain.push("{{")
+            at = open + 2
+            continue
+        }
+        plain.push(text[at..open])
+        let close = end_of_template(text, open + 2) ?? fail core.TemplateError { at: open, message: "missing }}" }
+        if !plain.is_empty() { out.push(.Text(std.mem.take(mut plain))) }
+        let inner: view str = text[open + 2..close]
+        out.push(parse_inner(inner, open)?)
+        at = close + 2
+    }
+    if !plain.is_empty() { out.push(.Text(move plain)) }
+    out
+}
+
+/// The index of the `}}` that closes a template, skipping quoted text.
+priv fn end_of_template(text: str, from: u64) -> Option<u64> {
+    let quoted = false
+    let i = from
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted && c == '\\' { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        if !quoted && c == '}' && i + 1 < text.len() && text.byte(i + 1) == '}' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_inner(inner: str, at: u64) -> core.Piece fails { core.TemplateError } {
+    let body = inner.trim()
+    if body.is_empty() { fail core.TemplateError { at, message: "empty {{ }}" } }
+    if !body.starts_with("response") || !body.contains("(") {
+        if body.contains("(") || body.contains("\"") {
+            fail core.TemplateError { at, message: "unknown function in {{$body}}; only response(...) exists" }
+        }
+        return .Var(move body)
+    }
+    let open = body.find("(") ?? 0
+    let called: view str = body[..open]
+    if called.trim_view() != "response" || !body.ends_with(")") {
+        fail core.TemplateError { at, message: "write {{response(\"Request name\", \"$$.path\")}}" }
+    }
+    let args = parse_args(body[open + 1..body.len() - 1], at)?
+    if args.len() < 1 || args.len() > 3 {
+        fail core.TemplateError { at, message: "response(...) takes a request name, a path and an optional \"if_missing\" or \"always\"" }
+    }
+    let refresh: core.Refresh = .Never
+    if args.len() == 3 {
+        refresh = match args[2] {
+            "never" => .Never
+            "if_missing" => .IfMissing
+            "always" => .Always
+            other => fail core.TemplateError { at, message: "\"$other\" should be \"never\", \"if_missing\" or \"always\"" }
+        }
+    }
+    .Response(core.Ref {
+        request: args[0].clone()
+        path: if args.len() > 1 { args[1].clone() } else { "body" }
+        refresh
+    })
+}
+
+/// Comma-separated quoted strings.
+priv fn parse_args(text: str, at: u64) -> Vec<str> fails { core.TemplateError } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        if i >= text.len() { break }
+        if text.byte(i) != '"' { fail core.TemplateError { at, message: "put response(...) arguments in double quotes" } }
+        i += 1
+        let arg = std.bytes.Bytes.new()
+        while i < text.len() && text.byte(i) != '"' {
+            if text.byte(i) == '\\' && i + 1 < text.len() { i += 1 }
+            arg.push_byte(text.byte(i))
+            i += 1
+        }
+        if i >= text.len() { fail core.TemplateError { at, message: "missing closing quote" } }
+        i += 1
+        out.push(arg.to_str() ?? "")
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        if i < text.len() {
+            if text.byte(i) != ',' { fail core.TemplateError { at, message: "separate arguments with a comma" } }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Shown wherever a secret would be.
+pub const MASK: str = "••••••"
+
+@derive(Eq, Show)
+pub struct Var {
+    pub name: str
+    pub value: str
+    pub secret: bool = false
+}
+
+/// Fills in templates, collecting every problem instead of stopping at the first.
+pub struct Resolver {
+    /// In lookup order: the first variable with a name wins.
+    priv vars: Vec<core.Var>
+    priv responses: Map<str, str>
+    priv masked: bool
+    priv stack: Vec<str> = []
+    /// Names no variable has.
+    pub missing: Vec<str> = []
+    /// Responses to fetch before trying again.
+    pub needed: Vec<core.Ref> = []
+    pub errors: Vec<str> = []
+}
+
+/// With `masked`, secret variables come out as `MASK`.
+pub fn Resolver.new(vars: Vec<core.Var>, responses: Map<str, str>, masked: bool = false) -> core.Resolver {
+    core.Resolver { vars: vars.clone(), responses: responses.clone(), masked }
+}
+
+/// The key a fetched response value is stored under.
+pub fn Ref.key(r: core.Ref) -> str { "${r.request}\n${r.path}" }
+
+pub fn Resolver.is_clean(r: core.Resolver) -> bool {
+    r.missing.is_empty() && r.needed.is_empty() && r.errors.is_empty()
+}
+
+pub fn Resolver.fill(mut r: core.Resolver, text: str) -> str {
+    if !text.contains("{{") { return text.clone() }
+    let pieces = try { core.parse_template(text)? } catch {
+        core.TemplateError { message, .. } => {
+            push_unique(mut r.errors, message)
+            return text.clone()
+        }
+    }
+    let out: str = ""
+    for piece in pieces {
+        match piece {
+            .Text(t) => out.push(t)
+            .Var(name) => out.push(r.fill_var(name))
+            .Response(source) => out.push(r.fill_response(source))
+        }
+    }
+    out
+}
+
+priv fn Resolver.fill_var(mut r: core.Resolver, name: str) -> str {
+    let index = r.vars.find_index { v => v.name == name }
+    let .Some(i) = index else {
+        push_unique(mut r.missing, name)
+        return ""
+    }
+    if r.stack.contains(name) {
+        let path = std.text.join(r.stack, " -> ")
+        push_unique(mut r.errors, "variables refer to each other in a circle: $path -> $name")
+        return ""
+    }
+    if r.masked && r.vars[i].secret { return core.MASK }
+    let value = r.vars[i].value.clone()
+    r.stack.push(name.clone())
+    let out = r.fill(value)
+    r.stack.truncate(r.stack.len() - 1)
+    out
+}
+
+priv fn Resolver.fill_response(mut r: core.Resolver, source: core.Ref) -> str {
+    if r.responses.lookup(source.key()) is .Some(v) { return v }
+    if !r.needed.contains(source) { r.needed.push(source.clone()) }
+    ""
+}
+
+/// One line per problem, ready to show.
+pub fn Resolver.problems(r: core.Resolver) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in r.missing { out.push("No variable is called \"$name\"") }
+    for source in r.needed { out.push("\"${source.request}\" has no saved response to read ${source.path} from") }
+    for e in r.errors { out.push(e.clone()) }
+    out
+}
+
+pub fn push_unique(mut items: Vec<str>, item: str) {
+    if !items.contains(item) { items.push(item.clone()) }
+}

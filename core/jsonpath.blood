@@ -1,0 +1,96 @@
+/// The small, unambiguous part of JSONPath: `$.a.b`, `$['a b']`, `$[0]`, `$[-1]`.
+namespace core
+
+@derive(Eq, Show)
+pub enum Step { Field { name: str }, Index { at: i64 } }
+
+@derive(Eq, Show)
+pub struct PathError { pub message: str }
+
+pub fn parse_path(path: str) -> Vec<core.Step> fails { core.PathError } {
+    let text = path.trim()
+    if !text.starts_with("$") { fail core.PathError { message: "a JSON path starts with $$" } }
+    let steps: Vec<core.Step> = []
+    let i: u64 = 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            let from = i + 1
+            i = from
+            while i < text.len() && text.byte(i) != '.' && text.byte(i) != '[' { i += 1 }
+            if i == from { fail core.PathError { message: "a name is missing after . in $text" } }
+            let name: view str = text[from..i]
+            if name == "*" { fail core.PathError { message: "wildcards aren't supported in $text" } }
+            steps.push(.Field(name.to_owned()))
+        } else if c == '[' {
+            i += 1
+            if i < text.len() && (text.byte(i) == '\'' || text.byte(i) == '"') {
+                let quote = text.byte(i)
+                let from = i + 1
+                i = from
+                while i < text.len() && text.byte(i) != quote { i += 1 }
+                if i + 1 >= text.len() || text.byte(i + 1) != ']' { fail core.PathError { message: "missing ] in $text" } }
+                let name: view str = text[from..i]
+                steps.push(.Field(name.to_owned()))
+                i += 2
+            } else {
+                let close = text.find_from("]", i) ?? fail core.PathError { message: "missing ] in $text" }
+                let digits: view str = text[i..close]
+                let at = std.num.parse_i64(digits) ?? fail core.PathError { message: "[$digits] should be a number or a quoted name" }
+                steps.push(.Index(at))
+                i = close + 1
+            }
+        } else {
+            fail core.PathError { message: "expected . or [ in $text" }
+        }
+    }
+    steps
+}
+
+/// Reads `path` from JSON text. A string comes back without its quotes, anything else as JSON.
+pub fn read_json(json: [u8], path: str) -> str fails { core.PathError } {
+    let steps = core.parse_path(path)?
+    let root = std.json.Value.parse_bytes(json) ?? fail core.PathError { message: "the response isn't JSON" }
+    follow(root, steps, 0, path)?
+}
+
+priv fn follow(v: std.json.Value, steps: Vec<core.Step>, at: u64, path: str) -> str fails { core.PathError } {
+    if at == steps.len() {
+        return if v.as_str() is .Some(s) { s } else { v.encode() }
+    }
+    match steps[at] {
+        .Field(name) => {
+            if v.get_view(name) is .Some(next) { return follow(next, steps, at + 1, path)? }
+            fail core.PathError { message: "$path: there is no \"$name\"" }
+        }
+        .Index(n) => {
+            let len = if v.is_array() { v.len().to_i64() } else { 0 }
+            let real = if n < 0 { len + n } else { n }
+            if real >= 0 && real < len {
+                if v.at_view(real.to_u64()) is .Some(next) { return follow(next, steps, at + 1, path)? }
+            }
+            fail core.PathError { message: "$path: there is no item $n" }
+        }
+    }
+}
+
+test "paths read strings, numbers, nested values and list items" {
+    let json = r#"{"token": "a\"b", "user": {"id": 7, "first name": "Ada"}, "items": [1, {"x": null}, 3]}"#
+    assert core.read_json(json, "$.token")? == "a\"b"
+    assert core.read_json(json, "$.user.id")? == "7"
+    assert core.read_json(json, "$.user['first name']")? == "Ada"
+    assert core.read_json(json, "$.items[-1]")? == "3"
+    assert core.read_json(json, "$.items[1]")? == r#"{"x":null}"#
+    assert core.read_json("[[5]]", "$[0][0]")? == "5"
+}
+
+priv fn why(json: str, path: str) -> str {
+    try { core.read_json(json, path)? } catch { core.PathError { message } => message }
+}
+
+test "a path that doesn't match says where it stopped" {
+    assert why("{}", "$.a.b") == "$.a.b: there is no \"a\""
+    assert why("[1]", "$[4]") == "$[4]: there is no item 4"
+    assert why("<html>", "$.a") == "the response isn't JSON"
+    for bad in ["token", "$.", "$[", "$[x]", "$['a", "$$a", "$.*"] { assert why("{}", bad).len() > 0 }
+}

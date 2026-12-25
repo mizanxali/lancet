@@ -5,7 +5,7 @@ namespace store
 pub struct Environment { pub id: i64, pub name: str }
 
 /// A variable of an environment, or of the whole workspace. A secret's value isn't here: it is
-/// in the Keychain under `Variable.account`.
+/// in the Keychain under `account`, a random name so two databases never share an entry.
 @derive(sql.Row, Eq, Show)
 pub struct Variable {
     pub id: i64
@@ -14,12 +14,10 @@ pub struct Variable {
     pub value: str
     pub secret: bool
     pub enabled: bool
+    pub account: str
 }
 
-/// The Keychain account that holds a secret variable's value.
-pub fn Variable.account(v: store.Variable) -> str { "variable-${v.id}" }
-
-@derive(sql.Row)
+@derive(sql.Row, Copy)
 struct VarId { id: i64 }
 
 pub fn environments(workspace: i64) -> Vec<store.Environment> needs { sql.Db } fails { sql.Error } {
@@ -39,12 +37,14 @@ pub fn delete_environment(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn variables(workspace: i64) -> Vec<store.Variable> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, environment_id, name, value, secret, enabled FROM variable WHERE workspace_id = $workspace ORDER BY id".query_as<store.Variable>()?
+    sql"SELECT id, environment_id, name, value, secret, enabled, account FROM variable WHERE workspace_id = $workspace ORDER BY id".query_as<store.Variable>()?
 }
 
-pub fn add_variable(workspace: i64, environment: Option<i64>, name: str, value: str, secret: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_variable(workspace: i64, environment: Option<i64>, name: str, value: str, secret: bool) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let shown = if secret { "" } else { value }
-    sql"INSERT INTO variable(workspace_id, environment_id, name, value, secret) VALUES($workspace, $environment, $name, $shown, $secret) RETURNING id".returning_one<VarId>()?.id
+    let account = "variable-"
+    for b in std.sys.Random.bytes(12) ?? fail .Internal { std.text.push_hex_u64(mut account, b.to_u64(), 2) }
+    sql"INSERT INTO variable(workspace_id, environment_id, name, value, secret, account) VALUES($workspace, $environment, $name, $shown, $secret, $account) RETURNING id".returning_one<VarId>()?.id
 }
 
 /// Saves everything but a secret's value, which is dropped even if it was passed in.

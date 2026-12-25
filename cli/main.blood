@@ -148,7 +148,9 @@ pub fn execute(command: lancet.Command, workspace: i64) -> u8
             let all = store.variables(workspace)?
             let i = all.find_index({ v => v.name == name && v.environment_id == place })
             let id = if i is .Some(at) { all[at].id } else { store.add_variable(workspace, place, name, "", secret)? }
-            app.save_variable(store.Variable { id, environment_id: place, name: name.clone(), value: move text, secret, enabled: true })?
+            for v in store.variables(workspace)? {
+                if v.id == id { app.save_variable(store.Variable { value: text.clone(), secret, enabled: true, ..v.clone() })? }
+            }
             0
         }
     }

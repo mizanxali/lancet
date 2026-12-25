@@ -5,6 +5,7 @@ namespace net
 const SLICE_NS: u64 = 40_000_000
 
 /// When to give up, and who may ask to stop early.
+@derive(Copy)
 pub struct Limits {
     pub deadline: u64
     /// The timeout as the user set it, for messages.

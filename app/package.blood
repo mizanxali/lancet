@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ui.desktop", source: .Blood, caps: [], allow_ffi: true }

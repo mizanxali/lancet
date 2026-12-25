@@ -101,6 +101,10 @@ pub fn prepare(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource
     }
     let masked = core.Resolver.new(vars, responses, true)
     let shown = core.resolve(full, mut masked)
+    // A mask is for reading, so undo the escaping it got inside the URL.
+    let escaped: str = ""
+    std.enc.push_percent(mut escaped, core.MASK, .Component)
+    shown.url = shown.url.replace(escaped, core.MASK)
     app.Ready { body: outgoing.payload.encode(files, boundary), outgoing: move outgoing, shown: move shown, masker: app.Masker.new(vars, full), problems: move problems }
 }
 

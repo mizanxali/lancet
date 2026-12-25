@@ -22,7 +22,7 @@ pub fn delete_workspace(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM workspace WHERE id = $id".exec()?
 }
 
-@derive(sql.Row)
+@derive(sql.Row, Copy)
 struct Id { id: i64 }
 
 /// What a folder gives every request inside it.

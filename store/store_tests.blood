@@ -1,7 +1,7 @@
 namespace store
 
 test "requests and folders come back as saved, in order" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let ws = store.prepare()?
         assert store.prepare()? == ws && store.workspaces()? == [store.Workspace { id: ws, name: "Personal" }]
         let f = store.add_folder(ws, .None, "Users")?
@@ -26,7 +26,7 @@ test "requests and folders come back as saved, in order" {
 }
 
 test "a secret's value never reaches the database" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let ws = store.prepare()?
         let env = store.add_environment(ws, "Local")?
         let id = store.add_variable(ws, .Some(env), "token", "hunter2", true)?
@@ -45,7 +45,7 @@ priv fn sample(request: Option<i64>, n: i64) -> store.Past {
 }
 
 test "history keeps the newest responses and their bodies" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let ws = store.prepare()?
         let r = store.add_request(ws, .None, core.Request { name: "x" })?
         let last: i64 = 0
@@ -60,7 +60,7 @@ test "history keeps the newest responses and their bodies" {
 }
 
 test "a cookie set again replaces the old one" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let ws = store.prepare()?
         let c = store.Cookie { id: 0, host: "a.test", path: "/", secure: true, name: "s", line: "s=1", at: 1 }
         store.save_cookie(ws, c)?

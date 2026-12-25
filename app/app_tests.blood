@@ -78,7 +78,10 @@ test "secrets are sent but never stored" {
         let ws = store.prepare()?
         let env = store.add_environment(ws, "Local")?
         let id = store.add_variable(ws, .Some(env), "pw", "", true)?
-        app.save_variable(store.Variable { id, environment_id: .Some(env), name: "pw", value: "p&ss w", secret: true, enabled: true })?
+        let pw = store.variables(ws)?[0].clone()
+        assert pw.id == id && pw.account.len() > 20
+        pw.value = "p&ss w"
+        app.save_variable(pw)?
         let r = core.Request {
             method: "POST", url: "a.test/{{pw}}"
             params: [core.Pair.of("k", "{{pw}}")]

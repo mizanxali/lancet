@@ -1,6 +1,6 @@
 Package {
     name: "store"
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "core" }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

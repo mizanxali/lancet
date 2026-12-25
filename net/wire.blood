@@ -207,7 +207,7 @@ pub fn decompress(encoding: str, move body: Vec<u8>, max: u64) -> (Vec<u8>, str)
         let name = std.text.ascii_lower_str(layers[i].trim())
         if name.is_empty() || name == "identity" || out.is_empty() { continue }
         let next: Option<Vec<u8>> = if name == "br" {
-            try { .Some(brotli.decompress(out, max)?) } catch { _e => .None }
+            try { .Some(brotli.decompress(out, max)?) } catch { brotli.Error.Truncated | brotli.Error.InvalidStream | brotli.Error.OutputTooLarge | brotli.Error.TrailingGarbage => .None }
         } else {
             try { .Some(http.decode_content(name, out, max)?) } catch { _e => .None }
         }

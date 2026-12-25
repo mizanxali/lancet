@@ -1,0 +1,134 @@
+namespace gui
+
+priv fn typed(c: gui.Code) -> str { "${core.cut(c.text, 0, c.caret)}|${core.cut(c.text, c.caret, c.text.len())}" }
+
+priv fn editor(text: str) -> gui.Code { gui.Code.new(text, .Plain, false, 10) }
+
+test "long lines wrap and rows know their line" {
+    let c = editor("short\n0123456789abc\n\nend")
+    assert c.row_count() == 5 && c.line_count() == 4
+    assert c.row_of(6) == 1 && c.row_of(17) == 2 && c.row_end(1) == 16 && c.row_end(2) == 19
+    assert c.col_of(18) == 2
+    assert c.offset_at(2, 99.0) == 19 && c.offset_at(9, 99.0) == c.text.len()
+    c.fit(40)
+    assert c.row_count() == 4
+}
+
+test "wide characters take two cells and are never cut in half" {
+    let c = editor("日本語日本語x")
+    assert c.row_count() == 2 && c.row_end(0) == 15
+    assert c.col_of(6) == 4 && c.offset_at(0, 4.2) == 6
+    c.place(3, false)
+    c.apply(.Right, false, 5)
+    assert c.caret == 6
+    c.apply(.Backspace, false, 5)
+    assert c.text == "日語日本語x" && c.caret == 3
+}
+
+test "typing, undo and redo" {
+    let c = editor("")
+    for ch in ["h", "i", " ", "y", "o"] { c.insert(ch) }
+    assert typed(c) == "hi yo|"
+    c.undo_last()
+    assert c.text == "hi "
+    c.undo_last()
+    c.undo_last()
+    assert c.text == ""
+    c.undo_last()
+    for _ in 0..3u64 { c.redo_last() }
+    assert typed(c) == "hi yo|"
+    c.select_all()
+    c.insert("new")
+    c.undo_last()
+    assert c.text == "hi yo"
+}
+
+test "a new line keeps the indent and opens up brackets" {
+    let c = editor("  a: {}")
+    c.place(6, false)
+    c.apply(.Enter, false, 5)
+    assert typed(c) == "  a: {\n    |\n  }"
+    let d = editor("  x")
+    d.place(3, false)
+    d.apply(.Enter, false, 5)
+    assert typed(d) == "  x\n  |"
+}
+
+test "tab indents selected lines and shift-tab takes it back" {
+    let c = editor("a\nb\nc")
+    c.anchor = 0
+    c.caret = 3
+    c.apply(.Tab, false, 5)
+    assert c.text == "  a\n  b\nc"
+    c.apply(.Outdent, false, 5)
+    assert c.text == "a\nb\nc"
+}
+
+test "up and down keep the column across short lines" {
+    let c = editor("abcdef\nx\nabcdef")
+    c.place(5, false)
+    c.apply(.Down, false, 5)
+    assert c.caret == 8
+    c.apply(.Down, false, 5)
+    assert c.caret == 14
+    c.apply(.Up, true, 5)
+    assert c.span() == (8, 14)
+}
+
+test "words and lines" {
+    let c = editor("one two_three")
+    assert c.word_after(0) == 3 && c.word_before(13) == 4
+    c.select_word(6)
+    assert c.selected() == "two_three"
+    c.select_line(2)
+    assert c.selected() == "one two_three"
+    c.apply(.WordBackspace, false, 5)
+    assert c.text == ""
+}
+
+test "search ignores case, wraps around and survives edits" {
+    let c = editor("Ada ada ADA")
+    c.find("ada")
+    assert c.found == [0, 4, 8]
+    c.go_to_match(false, 5)
+    assert c.selected() == "ada"
+    c.go_to_match(true, 5)
+    c.go_to_match(true, 5)
+    assert c.selected() == "ADA"
+    c.insert("x")
+    assert c.found == [0, 4]
+}
+
+test "a read-only text can be selected but not changed" {
+    let c = gui.Code.new("fixed", .Plain, true, 10)
+    c.select_all()
+    c.insert("x")
+    c.apply(.Backspace, false, 5)
+    assert c.text == "fixed" && c.selected() == "fixed"
+    assert gui.edit_for(.Enter, ui.Mods {}, true) is .None
+    assert gui.edit_for(.Char { ch: 'c' }, ui.Mods { cmd: true }, true) == .Some(.Copy)
+    assert gui.edit_for(.Enter, ui.Mods { cmd: true }, false) is .None
+}
+
+test "random edits undo all the way back" {
+    verify.property(seed: 5, trials: 200) { mut t =>
+        let c = editor("{\n  é日 x\n}")
+        let first = c.text.clone()
+        let bits: [str; 6] = ["a", "\n", "é", "{}", " ", "日"]
+        let steps: u64 = 1 + t.pick(12)
+        for _ in 0..steps {
+            c.place(c.text.floor_char_boundary(t.pick(c.text.len() + 1)), false)
+            if t.pick(3) == 0 { c.place(c.text.floor_char_boundary(t.pick(c.text.len() + 1)), true) }
+            match t.pick(5) {
+                0 => c.apply(.Backspace, false, 3)
+                1 => c.apply(.Enter, false, 3)
+                2 => c.apply(.WordBackspace, false, 3)
+                3 => c.apply(.Tab, false, 3)
+                _ => c.insert(bits[t.pick(6)])
+            }
+            if !c.text.is_char_boundary(c.caret) { return false }
+        }
+        for _ in 0..40u64 { c.undo_last() }
+        c.text == first
+    }
+}

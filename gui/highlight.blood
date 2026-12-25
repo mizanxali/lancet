@@ -1,0 +1,131 @@
+/// Colouring for bodies, queries and responses, one line at a time.
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum Lang { Plain, Json, GraphQl, Markup }
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Plain, Key, String, Number, Word, Mark, Comment, Template }
+
+@derive(Copy, Eq, Show)
+pub struct Token { pub from: u64, pub to: u64, pub tone: gui.Tone }
+
+/// Lines longer than this are shown in one colour, to keep drawing quick.
+const LONGEST: u64 = 20_000
+
+/// Guesses how to colour a body from its `Content-Type`.
+pub fn lang_for(content_type: str) -> gui.Lang {
+    let t = std.text.ascii_lower_str(content_type)
+    if t.contains("json") { .Json } else if t.contains("html") || t.contains("xml") || t.contains("svg") { .Markup }
+    else if t.contains("graphql") { .GraphQl } else { .Plain }
+}
+
+/// Splits `line` into tokens that cover it from start to end.
+pub fn tokens(lang: gui.Lang, line: str, templates: bool) -> Vec<gui.Token> {
+    let out: Vec<gui.Token> = []
+    let n = line.len()
+    if n == 0 { return out }
+    if n > LONGEST { return [gui.Token { from: 0, to: n, tone: .Plain }] }
+    let at: u64 = 0
+    let in_tag = false
+    while at < n {
+        let c = line.byte(at)
+        let from = at
+        let tone: gui.Tone = .Plain
+        if templates && c == '{' && at + 1 < n && line.byte(at + 1) == '{' {
+            at = (line.find_from("}}", at) ?? (n - 2)) + 2
+            tone = .Template
+        } else if lang is .Markup {
+            if in_tag && (c == '"' || c == '\'') {
+                at = quoted(line, at, c)
+                tone = .String
+            } else if c == '<' {
+                in_tag = true
+                at += 1
+                while at < n && line.byte(at) != ' ' && line.byte(at) != '>' { at += 1 }
+                tone = .Key
+            } else if c == '>' {
+                in_tag = false
+                at += 1
+                tone = .Key
+            } else {
+                while at < n && line.byte(at) != '<' && !(in_tag && (line.byte(at) == '>' || line.byte(at) == '"' || line.byte(at) == '\'')) { at += 1 }
+                tone = if in_tag { .Number } else { .Plain }
+            }
+        } else if lang is .Plain {
+            at += 1
+            while at < n && !(templates && line.byte(at) == '{') { at += 1 }
+        } else if c == '"' {
+            at = quoted(line, at, '"')
+            tone = if lang is .Json && next_is_colon(line, at) { .Key } else { .String }
+        } else if lang is .GraphQl && c == '#' {
+            at = n
+            tone = .Comment
+        } else if (c >= '0' && c <= '9') || (c == '-' && at + 1 < n && line.byte(at + 1) >= '0' && line.byte(at + 1) <= '9') {
+            at += 1
+            while at < n && is_number_part(line.byte(at)) { at += 1 }
+            tone = .Number
+        } else if is_word(c) || (lang is .GraphQl && (c == '$' || c == '@')) {
+            at += 1
+            while at < n && is_word(line.byte(at)) { at += 1 }
+            tone = word_tone(lang, line[from..at])
+        } else if c == ' ' {
+            while at < n && line.byte(at) == ' ' { at += 1 }
+        } else {
+            at += 1
+            tone = .Mark
+        }
+        out.push(gui.Token { from, to: at, tone })
+    }
+    out
+}
+
+/// Where a quoted string that opens at `at` ends, or the end of the line.
+priv fn quoted(line: str, at: u64, quote: u8) -> u64 {
+    let i = at + 1
+    while i < line.len() {
+        if line.byte(i) == '\\' { i += 2; continue }
+        if line.byte(i) == quote { return i + 1 }
+        i += 1
+    }
+    line.len()
+}
+
+priv fn next_is_colon(line: str, at: u64) -> bool {
+    let i = at
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    i < line.len() && line.byte(i) == ':'
+}
+
+priv fn is_number_part(c: u8) -> bool { (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' }
+
+priv fn word_tone(lang: gui.Lang, word: str) -> gui.Tone {
+    match word {
+        "true" | "false" | "null" => .Word
+        "query" | "mutation" | "subscription" | "fragment" | "on" => if lang is .GraphQl { .Word } else { .Plain }
+        w => if w.starts_with("$$") || w.starts_with("@") { .Number } else { .Plain }
+    }
+}
+
+test "tokens cover every line exactly, in every language" {
+    let lines: [str; 9] = [
+        "{\"a\": [1, -2.5e3, true, null], \"b\\\"c\": \"d\"}", "\"open", "{{x}} {{", "query ($$id: ID!) { a(b: \"c\") # hi", "<a href='x'>é</a", "  é日", "-", "\"\\", "plain {text}",
+    ]
+    for line in lines {
+        for lang in [gui.Lang.Plain, .Json, .GraphQl, .Markup] {
+            for templates in [true, false] {
+                let at: u64 = 0
+                for t in gui.tokens(lang, line, templates) {
+                    assert t.from == at && t.to > t.from && t.to <= line.len() && line.is_char_boundary(t.to)
+                    at = t.to
+                }
+                assert at == line.len()
+            }
+        }
+    }
+}
+
+test "JSON keys, strings and templates get their own tones" {
+    let tones = [t.tone for t in gui.tokens(.Json, "\"k\": \"v\", 1, true, {{x}}", true) if t.tone != gui.Tone.Plain && t.tone != gui.Tone.Mark]
+    assert tones == [gui.Tone.Key, .String, .Number, .Word, .Template]
+}

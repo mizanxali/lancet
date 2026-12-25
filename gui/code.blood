@@ -1,0 +1,446 @@
+/// A text area for code: wrapped lines, selection, undo and search over text of any size. Used
+/// for bodies, queries and responses. This file is the model; `code_view.blood` draws it.
+namespace gui
+
+/// A stretch of text on one line of the screen. It ends where the next row starts.
+@derive(Copy)
+struct Row {
+    start: u32
+    /// The line of the text this row belongs to, counting from 1.
+    line: u32
+    /// Continues the row above because the line was too long.
+    wrapped: bool
+}
+
+struct Change { at: u64, removed: str, added: str, caret: u64 }
+
+pub struct Code {
+    pub text: str
+    pub lang: gui.Lang
+    pub read_only: bool
+    /// Bumped on every edit, so callers can tell when to save.
+    pub rev: u64 = 0
+    priv rows: Vec<Row>
+    priv cols: u64
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// Rows scrolled off the top; the fraction is a partly hidden row.
+    pub top: f32 = 0.0
+    /// The column Up and Down aim for.
+    priv goal: Option<u64> = .None
+    pub selecting: bool = false
+    pub focused: bool = false
+    /// Text an input method is still composing at the caret.
+    pub composing: str = ""
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    pub needle: str = ""
+    pub found: Vec<u64> = []
+    pub found_at: u64 = 0
+}
+
+pub fn Code.new(text: str, lang: gui.Lang, read_only: bool, cols: u64 = 80) -> gui.Code {
+    let rows = wrap_rows(text, cols)
+    gui.Code { text: text.clone(), lang, read_only, rows: move rows, cols }
+}
+
+/// How many cells a character takes: two for the wide ones of East Asian scripts and emoji.
+pub fn cells(ch: u32) -> u64 {
+    if ch < 0x1100 { return 1 }
+    let wide = ch <= 0x115F || (ch >= 0x2E80 && ch <= 0xA4CF) || (ch >= 0xAC00 && ch <= 0xD7A3)
+        || (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0xFE30 && ch <= 0xFE6F) || (ch >= 0xFF00 && ch <= 0xFF60)
+        || (ch >= 0x1F300 && ch <= 0x1FAFF) || (ch >= 0x20000 && ch <= 0x3FFFD)
+    if wide { 2 } else { 1 }
+}
+
+const TAB: u64 = 4
+
+/// The width of the character starting at `at`, and where the next one starts.
+priv fn step(text: str, at: u64, col: u64) -> (u64, u64) {
+    let b = text.byte(at)
+    if b < 128 { return (if b == '\t' { TAB - col % TAB } else { 1 }, at + 1) }
+    let d = std.text.decode_char(text, at)
+    (cells(d.c), at + d.len)
+}
+
+priv fn wrap_rows(text: str, cols: u64) -> Vec<Row> {
+    let most = std.num.max(cols, 8u64)
+    let out = Vec.with_capacity<Row>(text.len() / 32 + 1)
+    out.push(Row { start: 0, line: 1, wrapped: false })
+    let line: u32 = 1
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            at += 1
+            line += 1
+            col = 0
+            out.push(Row { start: at.to_u32(), line, wrapped: false })
+            continue
+        }
+        let (width, next) = step(text, at, col)
+        if col + width > most && col > 0 {
+            out.push(Row { start: at.to_u32(), line, wrapped: true })
+            col = 0
+        }
+        col += width
+        at = next
+    }
+    out
+}
+
+pub fn Code.row_count(c: gui.Code) -> u64 { c.rows.len() }
+
+pub fn Code.line_count(c: gui.Code) -> u64 { c.rows[c.rows.len() - 1].line.to_u64() }
+
+/// Fits the text to a new width, keeping the same text at the top.
+pub fn Code.fit(mut c: gui.Code, cols: u64) {
+    if cols == c.cols { return }
+    let first = c.rows[std.num.min(c.top.to_u64(), c.rows.len() - 1)].start.to_u64()
+    c.cols = cols
+    c.rows = wrap_rows(c.text, cols)
+    c.top = c.row_of(first).to_f32()
+}
+
+/// The end of a row's text, without its line break.
+pub fn Code.row_end(c: gui.Code, row: u64) -> u64 {
+    if row + 1 >= c.rows.len() { return c.text.len() }
+    let next = c.rows[row + 1]
+    if next.wrapped { next.start.to_u64() } else { next.start.to_u64() - 1 }
+}
+
+pub fn Code.row_of(c: gui.Code, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.rows.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.rows[mid].start.to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The cell column of a byte offset within its row.
+pub fn Code.col_of(c: gui.Code, at: u64) -> u64 {
+    let i = c.rows[c.row_of(at)].start.to_u64()
+    let col: u64 = 0
+    while i < at {
+        let (width, next) = step(c.text, i, col)
+        col += width
+        i = next
+    }
+    col
+}
+
+/// The byte offset nearest to a cell position.
+pub fn Code.offset_at(c: gui.Code, row: u64, col: f32) -> u64 {
+    let r = std.num.min(row, c.rows.len() - 1)
+    let i = c.rows[r].start.to_u64()
+    let end = c.row_end(r)
+    let x: u64 = 0
+    while i < end {
+        let (width, next) = step(c.text, i, x)
+        if x.to_f32() + width.to_f32() / 2.0 > col { break }
+        x += width
+        i = next
+    }
+    i
+}
+
+/// The selection in order.
+pub fn Code.span(c: gui.Code) -> (u64, u64) {
+    if c.caret < c.anchor { (c.caret, c.anchor) } else { (c.anchor, c.caret) }
+}
+
+pub fn Code.selected(c: gui.Code) -> str {
+    let (from, to) = c.span()
+    core.cut(c.text, from, to)
+}
+
+pub fn Code.place(mut c: gui.Code, at: u64, extend: bool) {
+    c.caret = at
+    if !extend { c.anchor = at }
+    c.goal = .None
+}
+
+pub fn Code.select_all(mut c: gui.Code) {
+    c.anchor = 0
+    c.caret = c.text.len()
+}
+
+/// Replaces the whole text, as when formatting. Can be undone.
+pub fn Code.set_text(mut c: gui.Code, text: str) {
+    if text == c.text { return }
+    c.anchor = 0
+    c.caret = c.text.len()
+    c.insert(text)
+    c.place(std.num.min(c.caret, c.text.len()), false)
+}
+
+/// Types `added` over the selection.
+pub fn Code.insert(mut c: gui.Code, added: str) {
+    let (from, to) = c.span()
+    c.replace(from, to, added)
+}
+
+priv fn Code.replace(mut c: gui.Code, from: u64, to: u64, added: str) {
+    if c.read_only || (from == to && added.is_empty()) { return }
+    let removed = core.cut(c.text, from, to)
+    let caret = c.caret
+    c.splice(from, to, added)
+    c.redo.clear()
+    // Letters typed in a row undo together, a word at a time.
+    let joins = removed.is_empty() && added.len() == 1 && added != "\n" && added != " "
+    if joins && !c.undo.is_empty() {
+        let last = c.undo.len() - 1
+        let u = c.undo[last]
+        if u.removed.is_empty() && !u.added.ends_with("\n") && !u.added.ends_with(" ") && u.at + u.added.len() == from && u.added.len() < 64 {
+            c.undo[last].added.push(added)
+            return
+        }
+    }
+    c.undo.push(Change { at: from, removed: move removed, added: added.clone(), caret })
+}
+
+priv fn Code.splice(mut c: gui.Code, from: u64, to: u64, added: str) {
+    c.text = "${c.text[..from]}$added${c.text[to..]}"
+    c.rows = wrap_rows(c.text, c.cols)
+    c.caret = from + added.len()
+    c.anchor = c.caret
+    c.goal = .None
+    c.rev += 1
+    if !c.needle.is_empty() { let needle = c.needle.clone(); c.find(needle) }
+}
+
+pub fn Code.undo_last(mut c: gui.Code) {
+    let last = (try c.undo.pop()).ok()
+    if move last is .Some(u) {
+        c.splice(u.at, u.at + u.added.len(), u.removed)
+        c.caret = std.num.min(u.caret, c.text.len())
+        c.anchor = c.caret
+        c.redo.push(u)
+    }
+}
+
+pub fn Code.redo_last(mut c: gui.Code) {
+    let last = (try c.redo.pop()).ok()
+    if move last is .Some(u) {
+        c.splice(u.at, u.at + u.removed.len(), u.added)
+        c.undo.push(u)
+    }
+}
+
+pub fn Code.before(c: gui.Code, at: u64) -> u64 { if at == 0 { 0 } else { c.text.floor_char_boundary(at - 1) } }
+
+pub fn Code.after(c: gui.Code, at: u64) -> u64 { if at >= c.text.len() { c.text.len() } else { step(c.text, at, 0).1 } }
+
+priv fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128 }
+
+pub fn Code.word_before(c: gui.Code, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(c.text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word(c.text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+pub fn Code.word_after(c: gui.Code, at: u64) -> u64 {
+    let i = at
+    while i < c.text.len() && !is_word(c.text.byte(i)) { i += 1 }
+    while i < c.text.len() && is_word(c.text.byte(i)) { i += 1 }
+    i
+}
+
+/// Selects the word around `at`, or the single character there.
+pub fn Code.select_word(mut c: gui.Code, at: u64) {
+    let from = at
+    let to = at
+    while from > 0 && is_word(c.text.byte(from - 1)) { from -= 1 }
+    while to < c.text.len() && is_word(c.text.byte(to)) { to += 1 }
+    if from == to { to = c.after(at) }
+    c.anchor = from
+    c.caret = to
+}
+
+pub fn Code.select_line(mut c: gui.Code, at: u64) {
+    c.anchor = c.line_start(at)
+    c.caret = std.num.min(c.line_end(at) + 1, c.text.len())
+}
+
+priv fn Code.line_start(c: gui.Code, at: u64) -> u64 {
+    let i = at
+    while i > 0 && c.text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn Code.line_end(c: gui.Code, at: u64) -> u64 {
+    let i = at
+    while i < c.text.len() && c.text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// What a key asks for, once the platform's chords are sorted out.
+@derive(Copy, Eq, Show)
+pub enum Edit {
+    Left, Right, Up, Down, WordLeft, WordRight, RowStart, RowEnd, PageUp, PageDown, Top, Bottom
+    Backspace, Delete, WordBackspace, LineBackspace, Enter, Tab, Outdent, SelectAll, Undo, Redo, Copy, Cut, Paste
+}
+
+/// The edit a key stands for, or `None` to leave the key to the rest of the app.
+pub fn edit_for(key: ui.KeyIn, m: ui.Mods, read_only: bool) -> Option<gui.Edit> {
+    if m.ctrl { return .None }
+    let edit: gui.Edit = match key {
+        .Left => if m.cmd { .RowStart } else if m.opt { .WordLeft } else { .Left }
+        .Right => if m.cmd { .RowEnd } else if m.opt { .WordRight } else { .Right }
+        .Up => if m.cmd { .Top } else { .Up }
+        .Down => if m.cmd { .Bottom } else { .Down }
+        .Home => .RowStart
+        .End => .RowEnd
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Char { ch } => {
+            if !m.cmd || m.opt { return .None }
+            if ch == 'a' { .SelectAll } else if ch == 'c' { .Copy } else if read_only { return .None }
+            else if ch == 'x' { .Cut } else if ch == 'v' { .Paste } else if ch == 'z' || ch == 'Z' { if m.shift { .Redo } else { .Undo } }
+            else { return .None }
+        }
+        _ => {
+            if read_only { return .None }
+            match key {
+                .Backspace => if m.cmd { .LineBackspace } else if m.opt { .WordBackspace } else { .Backspace }
+                .Delete => .Delete
+                .Enter => if m.cmd { return .None } else { .Enter }
+                .Tab => if m.shift { .Outdent } else { .Tab }
+                _ => return .None
+            }
+        }
+    }
+    .Some(edit)
+}
+
+/// Applies every edit that doesn't need the clipboard. `page` is how many rows fit on screen.
+pub fn Code.apply(mut c: gui.Code, e: gui.Edit, extend: bool, page: u64) {
+    let (from, to) = c.span()
+    let some = from != to
+    match e {
+        .Left => c.place(if some && !extend { from } else { c.before(c.caret) }, extend)
+        .Right => c.place(if some && !extend { to } else { c.after(c.caret) }, extend)
+        .WordLeft => c.place(c.word_before(c.caret), extend)
+        .WordRight => c.place(c.word_after(c.caret), extend)
+        .RowStart => {
+            let start = c.rows[c.row_of(c.caret)].start.to_u64()
+            // First to the text, then to the margin.
+            let text = start
+            while text < c.text.len() && (c.text.byte(text) == ' ' || c.text.byte(text) == '\t') { text += 1 }
+            c.place(if c.caret == text { start } else { text }, extend)
+        }
+        .RowEnd => c.place(c.row_end(c.row_of(c.caret)), extend)
+        .Top => c.place(0, extend)
+        .Bottom => c.place(c.text.len(), extend)
+        .Up => c.move_rows(1, true, extend)
+        .Down => c.move_rows(1, false, extend)
+        .PageUp => c.move_rows(page, true, extend)
+        .PageDown => c.move_rows(page, false, extend)
+        .Backspace => if some { c.insert("") } else { c.replace(c.before(c.caret), c.caret, "") }
+        .Delete => if some { c.insert("") } else { c.replace(c.caret, c.after(c.caret), "") }
+        .WordBackspace => if some { c.insert("") } else { c.replace(c.word_before(c.caret), c.caret, "") }
+        .LineBackspace => if some { c.insert("") } else { c.replace(c.line_start(c.caret), c.caret, "") }
+        .Enter => c.new_line()
+        .Tab => if core.cut(c.text, from, to).contains("\n") { c.indent(true) } else { c.insert("  ") }
+        .Outdent => c.indent(false)
+        .SelectAll => c.select_all()
+        .Undo => c.undo_last()
+        .Redo => c.redo_last()
+        .Copy | .Cut | .Paste => {}
+    }
+}
+
+priv fn Code.move_rows(mut c: gui.Code, by: u64, up: bool, extend: bool) {
+    let row = c.row_of(c.caret)
+    let col = c.goal ?? c.col_of(c.caret)
+    let at = if up { if row < by { 0 } else { c.offset_at(row - by, col.to_f32()) } }
+        else if row + by >= c.rows.len() { c.text.len() } else { c.offset_at(row + by, col.to_f32()) }
+    c.place(at, extend)
+    c.goal = .Some(col)
+}
+
+/// Starts a line with the indent of this one, one step deeper after an opening bracket.
+priv fn Code.new_line(mut c: gui.Code) {
+    let (from, to) = c.span()
+    let start = c.line_start(from)
+    let end = start
+    while end < from && c.text.byte(end) == ' ' { end += 1 }
+    let indent = core.cut(c.text, start, end)
+    let opens = from > 0 && (c.text.byte(from - 1) == '{' || c.text.byte(from - 1) == '[' || c.text.byte(from - 1) == '(')
+    let closes = to < c.text.len() && (c.text.byte(to) == '}' || c.text.byte(to) == ']' || c.text.byte(to) == ')')
+    if opens && closes {
+        c.insert("\n$indent  \n$indent")
+        c.place(from + 1 + indent.len() + 2, false)
+    } else { c.insert(if opens { "\n$indent  " } else { "\n$indent" }) }
+}
+
+/// Shifts the selected lines by two spaces.
+priv fn Code.indent(mut c: gui.Code, deeper: bool) {
+    let (from, to) = c.span()
+    let start = c.line_start(from)
+    let end = c.line_end(if to > from && c.text.byte(to - 1) == '\n' { to - 1 } else { to })
+    let lines = core.cut(c.text, start, end).split("\n")
+    let out: Vec<str> = []
+    for l in lines {
+        if deeper { out.push(if l.is_empty() { "" } else { "  $l" }) } else {
+            let cut: u64 = if l.starts_with("  ") { 2 } else if l.starts_with(" ") { 1 } else { 0 }
+            out.push(core.cut(l, cut, l.len()))
+        }
+    }
+    let text = std.text.join(out, "\n")
+    c.replace(start, end, text)
+    c.anchor = start
+    c.caret = start + text.len()
+}
+
+/// Scrolls just enough to show the caret in `page` rows.
+pub fn Code.reveal(mut c: gui.Code, page: u64) {
+    let row = c.row_of(c.caret).to_f32()
+    let fits = std.num.max(page, 1u64).to_f32()
+    if row < c.top { c.top = row }
+    if row + 1.0 > c.top + fits { c.top = row + 1.0 - fits }
+    c.clamp(page)
+}
+
+pub fn Code.clamp(mut c: gui.Code, page: u64) {
+    let rows = c.rows.len().to_f32()
+    let most = std.num.max(rows - page.to_f32(), 0.0f32)
+    c.top = std.num.max(std.num.min(c.top, most), 0.0f32)
+}
+
+/// Finds `needle` everywhere, ignoring ASCII case, and picks the first match from the caret on.
+pub fn Code.find(mut c: gui.Code, needle: str) {
+    c.needle = needle.clone()
+    c.found = []
+    c.found_at = 0
+    if needle.is_empty() { return }
+    let at: u64 = 0
+    while c.found.len() < 10_000 {
+        let hit = std.text.find_fold_from(c.text, needle, at) ?? break
+        c.found.push(hit)
+        at = hit + needle.len()
+    }
+    let (from, _) = c.span()
+    c.found_at = c.found.find_index({ hit => hit >= from }) ?? 0
+}
+
+/// Goes to the next or previous match and selects it.
+pub fn Code.go_to_match(mut c: gui.Code, back: bool, page: u64) {
+    if c.found.is_empty() { return }
+    let n = c.found.len()
+    c.found_at = if back { (c.found_at + n - 1) % n } else { (c.found_at + 1) % n }
+    c.show_match(page)
+}
+
+pub fn Code.show_match(mut c: gui.Code, page: u64) {
+    if c.found.is_empty() { return }
+    let at = c.found[c.found_at]
+    c.anchor = at
+    c.caret = c.text.floor_char_boundary(std.num.min(at + c.needle.len(), c.text.len()))
+    let row = c.row_of(at).to_f32()
+    if row < c.top || row + 1.0 > c.top + page.to_f32() { c.top = row - page.to_f32() / 3.0 }
+    c.clamp(page)
+}

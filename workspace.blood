@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "net", "store", "app", "cli"]
+    members: ["core", "net", "store", "app", "cli", "gui"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }

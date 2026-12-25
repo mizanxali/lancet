@@ -1,0 +1,41 @@
+/// Trusting extra certificate authorities on top of the ones macOS trusts.
+namespace net
+
+/// Adds the PEM certificates in the file at `path`, if there is one. It is read on every
+/// connection, so a change in Settings applies to the next request.
+pub layer net.ExtraRoots(path: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let system = std.sys.TlsRoots.system_roots()?
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return system }
+        let extra = std.sys.Fs.read(path)?
+        match move system {
+            .Pem(bytes) => {
+                bytes.push_byte('\n')
+                bytes.push_bytes(extra.view_of())
+                .Pem(move bytes)
+            }
+            .Der { certs, ca_only, denied } => {
+                for der in net.pem_certificates(std.text.from_utf8_lossy(extra.view_of())) { certs.push(der.clone()) }
+                .Der { certs: move certs, ca_only, denied: move denied }
+            }
+        }
+    }
+}
+
+const BEGIN: str = "-----BEGIN CERTIFICATE-----"
+const END: str = "-----END CERTIFICATE-----"
+
+/// Every certificate in PEM text, decoded.
+pub fn pem_certificates(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    loop {
+        let begin = text.find_from(BEGIN, at) ?? break
+        let from = begin + BEGIN.len()
+        let end = text.find_from(END, from) ?? break
+        let packed = core.cut(text, from, end).replace("\n", "").replace("\r", "").replace(" ", "")
+        try { out.push(std.enc.base64_decode_vec(packed, .Standard)?) } catch { std.Malformed { .. } => {} }
+        at = end + END.len()
+    }
+    out
+}

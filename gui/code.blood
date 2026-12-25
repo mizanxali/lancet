@@ -131,6 +131,68 @@ pub fn Code.col_of(c: gui.Code, at: u64) -> u64 {
     col
 }
 
+/// The cell column of `at` counted along `row`, even when `at` is where the next row begins.
+pub fn Code.col_in(c: gui.Code, row: u64, at: u64) -> u64 {
+    let start = c.row_start(row)
+    let part: view str = c.text[start..std.num.max(at, start)]
+    gui.text_cells(part)
+}
+
+pub fn Code.row_start(c: gui.Code, row: u64) -> u64 { c.rows[row].start.to_u64() }
+
+pub fn Code.line_of(c: gui.Code, row: u64) -> u64 { c.rows[row].line.to_u64() }
+
+pub fn Code.is_wrapped(c: gui.Code, row: u64) -> bool { c.rows[row].wrapped }
+
+/// How many cells a piece of one row takes.
+pub fn text_cells(text: str) -> u64 {
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (width, next) = step(text, at, col)
+        col += width
+        at = next
+    }
+    col
+}
+
+/// The byte offset under a point inside the text area.
+pub fn Code.hit(c: gui.Code, x: f32, y: f32, cell: f32) -> u64 {
+    let row = y / ROW_H + c.top
+    if row < 0.0 { return 0 }
+    c.offset_at(row.to_u64(), std.num.max((x - GUTTER) / cell, 0.0f32))
+}
+
+/// The matches that touch `from..to`.
+pub fn Code.hits_in(c: gui.Code, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lo: u64 = 0
+    let hi = c.found.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.found[mid] + c.needle.len() <= from { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < c.found.len() && c.found[lo] < to { out.push(c.found[lo]); lo += 1 }
+    out
+}
+
+/// Colours for one row, with offsets counted from the row's start.
+pub fn row_tokens(c: gui.Code, row: u64) -> Vec<gui.Token> {
+    let start = c.row_start(row)
+    let end = c.row_end(row)
+    let head = row
+    while head > 0 && c.rows[head].wrapped && row - head < 200 { head -= 1 }
+    let line_from = c.row_start(head)
+    // Colour the line up to the end of this row, then keep the part that falls in it.
+    let out: Vec<gui.Token> = []
+    for t in gui.tokens(c.lang, c.text[line_from..end], !c.read_only) {
+        let a = std.num.max(line_from + t.from, start)
+        let b = std.num.min(line_from + t.to, end)
+        if b > a { out.push(gui.Token { from: a - start, to: b - start, tone: t.tone }) }
+    }
+    out
+}
+
 /// The byte offset nearest to a cell position.
 pub fn Code.offset_at(c: gui.Code, row: u64, col: f32) -> u64 {
     let r = std.num.min(row, c.rows.len() - 1)

@@ -121,3 +121,15 @@ pub fn Masker.mask(m: app.Masker, text: str) -> str {
     for s in m.secrets { if out.contains(s) { out = out.replace(s, core.MASK) } }
     out
 }
+
+/// Secrets read ahead of time, for threads that must not call the Keychain themselves.
+pub layer app.HeldSecrets(secrets: Map<str, str>): ui.desktop.CredentialHost {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        let value = secrets.get_cloned(account) ?? fail .NotFound
+        std.bytes.of_str(value)
+    }
+
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } { fail .Unsupported }
+
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } { fail .Unsupported }
+}

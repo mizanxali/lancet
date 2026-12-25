@@ -1,0 +1,238 @@
+/// Everything that opens over the window.
+namespace gui
+
+pub fn panel_layer(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.42)) })
+    v.button_box("shade", "Close", .Fill, .Fill, shade, .Dismiss)
+    let (w, h): (f32, ui.Sizing) = match s.panel {
+        .Palette => (540.0, .Hug)
+        .Environments => (760.0, .Fixed(std.num.min(s.h - 90.0, 520.0f32)))
+        .Folder(_) => (620.0, .Fixed(std.num.min(s.h - 90.0, 540.0f32)))
+        .Schema => (640.0, .Fixed(std.num.min(s.h - 90.0, 560.0f32)))
+        .Cookies | .Preview { .. } => (680.0, .Fixed(std.num.min(s.h - 120.0, 440.0f32)))
+        .Settings => (520.0, .Hug)
+        .Confirm { .. } | .NewWorkspace => (400.0, .Hug)
+        .None => return
+    }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("modal", ui.Box { h: .Fill, align: .Center, style: place, pad: ui.Insets { top: if s.panel is .Palette { 84.0 } else { 52.0 } } }) { mut v =>
+        let card = v.style(ui.Style { overlay: true, bg: .Some(k.p.panel), border_w: 1.0, border: .Some(k.p.line), radius: 12.0, clip_children: true, shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.35 })
+        v.col("card", ui.Box { w: .Fixed(std.num.min(w, s.w - 40.0)), h, style: card }) { mut v =>
+            match s.panel {
+                .Palette => palette_panel(mut v, s, k)
+                .Environments => environments_panel(mut v, s, k)
+                .Folder(id) => folder_panel(mut v, s, id, k)
+                .Schema => schema_panel(mut v, s, k)
+                .Cookies => cookies_panel(mut v, s, k)
+                .Preview { text, problems } => preview_panel(mut v, text, problems, k)
+                .Settings => settings_panel(mut v, s, k)
+                .Confirm { what, victim } => confirm_panel(mut v, what, victim, k)
+                .NewWorkspace => workspace_panel(mut v, s, k)
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn title_bar(mut v: ui.View<gui.Msg>, title: str, k: gui.Look) {
+    v.row("title", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets { left: 16.0, right: 8.0 } }) { mut v =>
+        gui.words(mut v, "text", title, 14.0, ui.FACE_SEMIBOLD, k.p.text)
+        v.describe_heading()
+        v.space()
+        gui.icon_button(mut v, "close", "Close", "xmark", k, .Dismiss)
+    }
+    gui.line_h(mut v, "under_title", k)
+}
+
+priv fn palette_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    let st = v.style(ui.Style { color: .Some(k.p.text), pad: ui.Insets.xy(16.0, 11.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    v.field("entry", "Search requests and commands", s.entry, ui.FieldSpec { h: .Fixed(44.0), font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)), style: st }, { move x => .PaletteText(move x) })
+    v.on_key(.Down, ui.Mods {}, .PaletteMove(false))
+    v.on_key(.Up, ui.Mods {}, .PaletteMove(true))
+    v.on_key(.Enter, ui.Mods {}, .PaletteRun(.None))
+    gui.line_h(mut v, "under", k)
+    v.col("items", ui.Box { gap: 1.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        let items = gui.palette(s)
+        for i in 0..items.len() {
+            let on = i == s.palette_at
+            let row = v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, style: row, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.on_click(.PaletteRun(.Some(i)))
+                gui.short_words(mut v, "label", items[i].label, .Fill, 13.0, ui.FACE_REGULAR, k.p.text)
+                gui.words(mut v, "hint", items[i].hint, 12.0, ui.FACE_REGULAR, k.p.faint)
+            }
+        }
+        if items.is_empty() { gui.words(mut v, "none", "Nothing matches", 13.0, ui.FACE_REGULAR, k.p.muted) }
+    }
+}
+
+priv fn environments_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    title_bar(mut v, "Environments and variables", k)
+    v.row("halves", ui.Box { h: .Fill }) { mut v =>
+        let side = v.style(ui.Style { bg: .Some(k.p.side) })
+        v.col("list", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 2.0, style: side, pad: ui.Insets.all(8.0) }) { mut v =>
+            env_row(mut v, "all", "Whole workspace", s.env_row is .None, .PickEnvironmentRow(.None), k)
+            for e in s.environments { env_row(mut v, "e${e.id}", e.name, s.env_row == .Some(e.id), .PickEnvironmentRow(.Some(e.id)), k) }
+            env_row(mut v, "add", "+ New environment", false, .NewEnvironment, k)
+        }
+        gui.line_v(mut v, "between", k)
+        v.scroll("vars", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            for e in s.environments {
+                if s.env_row != .Some(e.id) { continue }
+                v.row("name", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    gui.entry(mut v, "env_name", "Name", e.name, .Fill, k, ui.FACE_REGULAR, { move x => .RenameEnvironment { id: e.id, name: move x } })
+                    gui.quiet_button(mut v, "delete", "Delete…", false, k, .Ask { what: "the environment \"${e.name}\" and its variables", victim: .Environment(e.id) })
+                }
+            }
+            if s.env_row is .None { gui.words(mut v, "hint", "Every request can use these. A variable with the same name in the chosen environment wins.", 12.5, ui.FACE_REGULAR, k.p.muted) }
+            for x in s.variables {
+                if x.environment_id != s.env_row { continue }
+                let id = x.id
+                v.row("v$id", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    gui.check(mut v, "on", "Use ${x.name}", x.enabled, k, .Variable { id, edit: .Toggle })
+                    gui.entry(mut v, "name", "Name", x.name, .Fixed(150.0), k, ui.FACE_MONO, { move t => .Variable { id, edit: .Name(move t) } })
+                    let value = if x.secret { s.secrets.get_cloned(id) ?? "" } else { x.value.clone() }
+                    gui.entry(mut v, "value", if x.secret { "Secret, kept in the Keychain" } else { "Value" }, value, .Fill, k, ui.FACE_MONO, { move t => .Variable { id, edit: .Value(move t) } })
+                    gui.icon_button(mut v, "secret", if x.secret { "Stop keeping ${x.name} secret" } else { "Make ${x.name} secret" }, if x.secret { "lock.fill" } else { "lock.open" }, k, .Variable { id, edit: .Kind })
+                    gui.icon_button(mut v, "remove", "Remove ${x.name}", "xmark", k, .Variable { id, edit: .Remove })
+                }
+            }
+            gui.quiet_button(mut v, "new", "+ Add variable", false, k, .NewVariable)
+        }
+    }
+}
+
+priv fn env_row(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, move msg: gui.Msg, k: gui.Look) {
+    let st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if on { k.p.text } else { k.p.muted })
+        bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen)
+    })
+    v.button_box(key, net.shorten(label, 26), .Fill, .Fixed(28.0), st, move msg)
+}
+
+priv fn folder_panel(mut v: ui.View<gui.Msg>, s: gui.State, id: i64, k: gui.Look) {
+    title_bar(mut v, "Folder", k)
+    let .Some(f) = s.folder else { return }
+    v.scroll("content", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        gui.labelled(mut v, "name", "Name", f.name, "Name", k, { move x => .SetSlot { slot: .Name, text: move x } })
+        gui.words(mut v, "auth_title", "Auth for requests that have none", 12.5, ui.FACE_SEMIBOLD, k.p.muted)
+        gui.auth_editor(mut v, f.shared.auth, k)
+        gui.words(mut v, "headers_title", "Headers added to every request inside", 12.5, ui.FACE_SEMIBOLD, k.p.muted)
+        gui.pair_table(mut v, "headers", .FolderHeaders, f.shared.headers, "Header", "Value", k)
+        gui.words(mut v, "vars_title", "Variables", 12.5, ui.FACE_SEMIBOLD, k.p.muted)
+        gui.pair_table(mut v, "vars", .FolderVars, f.shared.vars, "Variable", "Value", k)
+        v.row("actions", ui.Box { gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            gui.main_button(mut v, "sub", "New folder inside", .Secondary, k, .NewFolder(.Some(id)))
+            gui.main_button(mut v, "delete", "Delete…", .Danger, k, .Ask { what: "the folder \"${f.name}\" and every request in it", victim: .Folder(id) })
+        }
+    }
+}
+
+priv fn schema_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    title_bar(mut v, "Schema", k)
+    if !s.has_tab() { return }
+    let t = s.tabs[s.active]
+    let .Some(schema) = t.schema else {
+        return gui.centered(mut v, if t.ticket is .Some(_) { "Asking the server for its schema…" } else if t.problems.is_empty() { "The schema hasn't been loaded." } else { t.problems[0] }, k)
+    }
+    v.row("roots", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        for name in [schema.query.clone(), schema.mutation.clone(), schema.subscription.clone()] {
+            if !name.is_empty() { gui.quiet_button(mut v, name, name, t.schema_type == name, k, .PickType(name.clone())) }
+        }
+        v.space()
+        gui.quiet_button(mut v, "reload", "Reload", false, k, .LoadSchema)
+    }
+    v.scroll("fields", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+        let .Some(ty) = schema.type_named(t.schema_type) else { return }
+        gui.words(mut v, "type", ty.name, 14.0, ui.FACE_SEMIBOLD, k.p.text)
+        if !ty.description.is_empty() { gui.words(mut v, "about", ty.description, 12.5, ui.FACE_REGULAR, k.p.muted) }
+        let operation = if ty.name == schema.query { "query" } else if ty.name == schema.mutation { "mutation" } else if ty.name == schema.subscription { "subscription" } else { "" }
+        for i in 0..ty.fields.len() {
+            let f = ty.fields[i]
+            v.row_ix(i, ui.Box { align: .Center, gap: 8.0, h: .Fixed(28.0) }) { mut v =>
+                let args = if f.args.is_empty() { "" } else { "(${std.text.join(["${a.name}: ${a.type_text}" for a in f.args], ", ")})" }
+                gui.short_words(mut v, "name", "${f.name}$args", .Fill, 12.0, ui.FACE_MONO, if f.deprecated { k.p.faint } else { k.p.text })
+                if !f.type_text.is_empty() { gui.quiet_button(mut v, "type", f.type_text, false, k, .PickType(core.base_type(f.type_text))) }
+                if !operation.is_empty() { gui.main_button(mut v, "use", "Use", .Secondary, k, .UseField { operation: operation.clone(), field: f.clone() }) }
+            }
+            if !f.description.is_empty() { gui.words(mut v, "d$i", f.description, 12.0, ui.FACE_REGULAR, k.p.faint) }
+        }
+    }
+}
+
+priv fn cookies_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    title_bar(mut v, "Cookies", k)
+    if s.cookies.is_empty() { return gui.centered(mut v, "Cookies that servers set are kept here and sent back to them.", k) }
+    v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        for c in s.cookies {
+            v.row("c${c.id}", ui.Box { align: .Center, gap: 10.0, h: .Fixed(28.0) }) { mut v =>
+                gui.short_words(mut v, "host", c.host, .Fixed(170.0), 12.5, ui.FACE_REGULAR, k.p.muted)
+                gui.short_words(mut v, "line", c.line, .Fill, 12.0, ui.FACE_MONO, k.p.text)
+                gui.icon_button(mut v, "remove", "Delete ${c.name}", "xmark", k, .DropCookie(c.id))
+            }
+        }
+        gui.quiet_button(mut v, "clear", "Delete all", false, k, .ClearCookies)
+    }
+}
+
+priv fn preview_panel(mut v: ui.View<gui.Msg>, text: str, problems: Vec<str>, k: gui.Look) {
+    title_bar(mut v, "What will be sent", k)
+    v.scroll("content", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        for i in 0..problems.len() { gui.words(mut v, "p$i", problems[i], 13.0, ui.FACE_REGULAR, k.p.bad) }
+        let st = v.style(ui.Style { font: ui.Font { line_height: 18.0, ..ui.Font.sized(12.0, ui.FACE_MONO) }, color: .Some(k.p.text) })
+        v.text("curl", text, st)
+    }
+    gui.line_h(mut v, "over", k)
+    v.row("actions", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+        gui.main_button(mut v, "copy", "Copy as curl", .Primary, k, .CopyCurl(false))
+        gui.main_button(mut v, "reveal", "Copy with secrets", .Secondary, k, .CopyCurl(true))
+    }
+}
+
+priv fn settings_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    title_bar(mut v, "Settings", k)
+    v.col("content", ui.Box { gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("theme", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            gui.words(mut v, "label", "Theme", 13.0, ui.FACE_REGULAR, k.p.text)
+            v.space()
+            gui.quiet_button(mut v, "dark", "Dark", !s.light, k, .SetTheme(false))
+            gui.quiet_button(mut v, "light", "Light", s.light, k, .SetTheme(true))
+        }
+        v.row("certificates", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            gui.words(mut v, "label", if s.certificates == 0 { "Extra trusted certificates: none" } else { "Extra trusted certificates: ${s.certificates}" }, 13.0, ui.FACE_REGULAR, k.p.text)
+            v.space()
+            if s.certificates > 0 { gui.quiet_button(mut v, "clear", "Remove all", false, k, .ClearCertificates) }
+            gui.main_button(mut v, "add", "Add PEM file…", .Secondary, k, .AddCertificate)
+        }
+        v.row("history", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            gui.words(mut v, "label", "The last ${store.KEEP} responses of each request are kept", 13.0, ui.FACE_REGULAR, k.p.text)
+            v.space()
+            gui.main_button(mut v, "clear_history", "Clear history", .Secondary, k, .ClearHistory)
+        }
+        gui.words(mut v, "where", s.database, 12.0, ui.FACE_MONO, k.p.faint)
+    }
+}
+
+priv fn confirm_panel(mut v: ui.View<gui.Msg>, what: str, victim: gui.Victim, k: gui.Look) {
+    v.col("content", ui.Box { gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font { line_height: 20.0, ..ui.Font.sized(14.0, ui.FACE_REGULAR) }, color: .Some(k.p.text) })
+        v.text("text", "Delete $what? This can't be undone.", st)
+        v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            v.space()
+            gui.main_button(mut v, "cancel", "Cancel", .Secondary, k, .Dismiss)
+            gui.main_button(mut v, "delete", "Delete", .Danger, k, .Delete(victim))
+        }
+    }
+}
+
+priv fn workspace_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
+    title_bar(mut v, "New workspace", k)
+    v.col("content", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        gui.entry(mut v, "entry", "Name", s.entry, .Fill, k, ui.FACE_REGULAR, { move x => .SetEntry(move x) })
+        v.on_key(.Enter, ui.Mods {}, .AddWorkspace)
+        v.row("actions", ui.Box { justify: .End }) { mut v =>
+            v.space()
+            gui.main_button(mut v, "create", "Create", .Primary, k, .AddWorkspace)
+        }
+    }
+}

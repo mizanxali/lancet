@@ -1,0 +1,96 @@
+/// Colours, and the command palette's list.
+namespace gui
+
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color
+    pub side: ui.Color
+    pub panel: ui.Color
+    pub field: ui.Color
+    pub line: ui.Color
+    pub hover: ui.Color
+    pub chosen: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub good: ui.Color
+    pub warn: ui.Color
+    pub bad: ui.Color
+    pub info: ui.Color
+    pub key: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub word: ui.Color
+    pub selection: ui.Color
+    pub hit: ui.Color
+    pub hit_now: ui.Color
+    pub scrollbar: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn colors(light: bool) -> gui.Palette {
+    if light {
+        return gui.Palette {
+            bg: rgb(0xFFFFFF), side: rgb(0xF5F5F7), panel: rgb(0xFFFFFF), field: rgb(0xF4F4F6), line: rgb(0xE1E1E6)
+            hover: rgb(0xEBEBEF), chosen: rgb(0xE2E4F5), text: rgb(0x1D1D22), muted: rgb(0x60606B), faint: rgb(0x74747F)
+            accent: rgb(0x4A50C8), on_accent: rgb(0xFFFFFF), good: rgb(0x1B7A43), warn: rgb(0x93590A), bad: rgb(0xC22B33), info: rgb(0x1F67B8)
+            key: rgb(0x7A3E9D), string: rgb(0x1B7A43), number: rgb(0xA3480C), word: rgb(0x1F67B8)
+            selection: rgb(0xCFD6FA), hit: rgb(0xFBE7A6), hit_now: rgb(0xF5B94A), scrollbar: rgb(0xC3C3CB)
+        }
+    }
+    gui.Palette {
+        bg: rgb(0x17171B), side: rgb(0x1D1D22), panel: rgb(0x222228), field: rgb(0x212127), line: rgb(0x303038)
+        hover: rgb(0x2A2A31), chosen: rgb(0x31324A), text: rgb(0xE8E8EC), muted: rgb(0xA3A3AF), faint: rgb(0x81818D)
+        accent: rgb(0x9BA1FF), on_accent: rgb(0x15151F), good: rgb(0x6BD08F), warn: rgb(0xE9B45C), bad: rgb(0xFF7B80), info: rgb(0x72B4F5)
+        key: rgb(0xC6A0F0), string: rgb(0x8FD6A4), number: rgb(0xF0B27A), word: rgb(0x72B4F5)
+        selection: rgb(0x3A3F6B), hit: rgb(0x5C4F22), hit_now: rgb(0x9A7A22), scrollbar: rgb(0x4A4A55)
+    }
+}
+
+pub fn method_color(method: str, p: gui.Palette) -> ui.Color {
+    match method {
+        "GET" | "HEAD" | "OPTIONS" => p.good
+        "POST" => p.warn
+        "PUT" | "PATCH" => p.info
+        "DELETE" => p.bad
+        _ => p.muted
+    }
+}
+
+pub fn status_color(status: i64, p: gui.Palette) -> ui.Color {
+    if status == 0 || status >= 500 { p.bad } else if status >= 400 { p.warn } else if status >= 300 { p.info } else { p.good }
+}
+
+pub struct Command { pub label: str, pub hint: str, pub msg: gui.Msg }
+
+/// Requests and actions that match what was typed, best first.
+pub fn palette(s: gui.State) -> Vec<gui.Command> {
+    let all: Vec<gui.Command> = []
+    for e in s.entries { all.push(gui.Command { label: app.full_name(e, s.folders), hint: badge_of(e.request), msg: .Open(e.id) }) }
+    all.push(gui.Command { label: "New request", hint: "⌘N", msg: .NewRequest(.None) })
+    all.push(gui.Command { label: "New folder", hint: "", msg: .NewFolder(.None) })
+    all.push(gui.Command { label: "Paste curl command", hint: "⇧⌘V", msg: .PasteCurl })
+    all.push(gui.Command { label: "Copy as curl", hint: "⇧⌘C", msg: .CopyCurl(false) })
+    all.push(gui.Command { label: "Preview the request", hint: "⌘P", msg: .Show(.Preview { text: "", problems: [] }) })
+    all.push(gui.Command { label: "Duplicate request", hint: "⌘D", msg: .Duplicate })
+    all.push(gui.Command { label: "Environments and variables", hint: "⌘E", msg: .Show(.Environments) })
+    for e in s.environments { all.push(gui.Command { label: "Use environment ${e.name}", hint: "", msg: .PickEnvironment(.Some(e.id)) }) }
+    all.push(gui.Command { label: "Search the response", hint: "⌘F", msg: .OpenSearch })
+    all.push(gui.Command { label: "Cookies", hint: "", msg: .Show(.Cookies) })
+    all.push(gui.Command { label: "Settings", hint: "⌘,", msg: .Show(.Settings) })
+    all.push(gui.Command { label: if s.light { "Use the dark theme" } else { "Use the light theme" }, hint: "", msg: .SetTheme(!s.light) })
+    if s.entry.trim_view().is_empty() { all.truncate(12); return all }
+    let scored: Vec<(i64, u64)> = []
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for i in 0..all.len() { if matcher.score_only_folded(s.entry, all[i].label, .Fold) is .Some(n) { scored.push((n, i)) } }
+    scored.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    scored.truncate(12)
+    [all[x.1].clone() for x in scored]
+}
+
+pub fn badge_of(r: core.Request) -> str {
+    match r.protocol { .Http => r.method.clone(), .GraphQl => "GQL", .Sse => "SSE", .WebSocket => "WS" }
+}

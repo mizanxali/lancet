@@ -1,0 +1,308 @@
+/// The window: sidebar, tabs, address bar, and the two panes under them.
+namespace gui
+
+/// What every drawing function needs.
+pub struct Look { p: gui.Palette, theme: ui.tokens.Theme }
+
+pub fn draw(s: gui.State, mut v: ui.View<gui.Msg>) {
+    let k = Look { p: gui.colors(s.light), theme: s.theme() }
+    let root = v.style(ui.Style { bg: .Some(k.p.bg), color: .Some(k.p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("main_row", ui.Box { h: .Fill }) { mut v =>
+            sidebar(mut v, s, k)
+            line_v(mut v, "edge", k)
+        }
+        v.col("main", ui.Box { h: .Fill, pad: ui.Insets { left: SIDEBAR + 1.0 } }) { mut v =>
+            tab_bar(mut v, s, k)
+            line_h(mut v, "under_tabs", k)
+            if s.has_tab() {
+                let t = s.tabs[s.active]
+                address_bar(mut v, t, k)
+                line_h(mut v, "under_bar", k)
+                panes(mut v, s, t, k)
+            } else { nothing_open(mut v, k) }
+        }
+        if s.menu is .Some(menu) { menu_layer(mut v, s, menu, k) }
+        if !(s.panel is .None) { gui.panel_layer(mut v, s, k) }
+        if !s.notice.is_empty() { notice(mut v, s, k) }
+    }
+    shortcuts(mut v, s)
+}
+
+priv fn shortcuts(mut v: ui.View<gui.Msg>, s: gui.State) {
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.key(.Char { ch: 'k' }, cmd, .Show(.Palette))
+    v.key(.Char { ch: 'n' }, cmd, .NewRequest(.None))
+    v.key(.Char { ch: 't' }, cmd, .NewRequest(.None))
+    v.key(.Char { ch: 'w' }, cmd, .CloseActive)
+    v.key(.Char { ch: 'e' }, cmd, .Show(.Environments))
+    v.key(.Char { ch: ',' }, cmd, .Show(.Settings))
+    v.key(.Char { ch: 'v' }, both, .PasteCurl)
+    v.key(.Char { ch: 'V' }, both, .PasteCurl)
+    if !(s.panel is .None) || !s.has_tab() { return }
+    v.key(.Enter, cmd, .Send)
+    v.key(.Char { ch: 'l' }, cmd, .FocusUrl)
+    v.key(.Char { ch: 'f' }, cmd, .OpenSearch)
+    v.key(.Char { ch: 'g' }, cmd, .Match(false))
+    v.key(.Char { ch: 'g' }, both, .Match(true))
+    v.key(.Char { ch: 'G' }, both, .Match(true))
+    v.key(.Char { ch: 'd' }, cmd, .Duplicate)
+    v.key(.Char { ch: 'p' }, cmd, .Show(.Preview { text: "", problems: [] }))
+    v.key(.Char { ch: 'c' }, both, .CopyCurl(false))
+    v.key(.Char { ch: 'C' }, both, .CopyCurl(false))
+    v.key(.Tab, ui.Mods { ctrl: true }, .StepTab(false))
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .StepTab(true))
+    for i in 0..std.num.min(s.tabs.len(), 9u64) { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .ShowTab(i)) }
+}
+
+// Small pieces
+
+pub fn line_h(mut v: ui.View<gui.Msg>, key: str, k: Look) { let st = v.style(ui.Style { bg: .Some(k.p.line) }); v.rect(key, ui.Box { h: .Fixed(1.0), style: st }) }
+
+pub fn line_v(mut v: ui.View<gui.Msg>, key: str, k: Look) { let st = v.style(ui.Style { bg: .Some(k.p.line) }); v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st }) }
+
+pub fn words(mut v: ui.View<gui.Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+/// One line of text cut off with an ellipsis at `w`.
+pub fn short_words(mut v: ui.View<gui.Msg>, key: str, text: str, w: ui.Sizing, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color), clip_children: true })
+    v.text_box(key, text, w, .Fixed(size + 7.0), st)
+}
+
+pub fn field_style(mut v: ui.View<gui.Msg>, k: Look, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(k.p.field), color: .Some(k.p.text), border_w: 1.0, border: .Some(k.p.line), pressed_border: .Some(k.p.accent)
+        radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.sized(if face == ui.FACE_MONO { 12.0 } else { 13.0 }, face)
+    })
+}
+
+/// A one-line text field. `label` shows while it is empty and names it for VoiceOver.
+pub fn entry(mut v: ui.View<gui.Msg>, key: str, label: str, value: str, w: ui.Sizing, k: Look, face: u8, send: (move str) -> gui.Msg) {
+    let style = field_style(mut v, k, face)
+    v.field(key, label, value, ui.FieldSpec { w, h: .Fixed(28.0), font: .Some(ui.Font.sized(if face == ui.FACE_MONO { 12.0 } else { 13.0 }, face)), style }, send)
+}
+
+/// A borderless button. `on` marks it as the chosen one of several.
+pub fn quiet_button(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: Look, move msg: gui.Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0), radius: 6.0, font: ui.Font.sized(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        color: .Some(if on { k.p.text } else { k.p.muted }), hover_color: .Some(k.p.text)
+        bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(if on { k.p.chosen } else { k.p.hover }), pressed_bg: .Some(k.p.chosen)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn icon_button(mut v: ui.View<gui.Msg>, key: str, label: str, symbol: str, k: Look, move msg: gui.Msg) {
+    ui.kit.icon_button(mut v, key, label, symbol, .Sm, .Ghost, k.theme, move msg)
+}
+
+pub fn main_button(mut v: ui.View<gui.Msg>, key: str, label: str, kind: ui.kit.ButtonKind, k: Look, move msg: gui.Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Md }, k.theme, move msg)
+}
+
+// The sidebar
+
+priv fn sidebar(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(k.p.side) })
+    v.col("side", ui.Box { w: .Fixed(SIDEBAR), h: .Fill, style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(TABS_H), align: .Center, pad: ui.Insets { left: 8.0, right: 6.0 } }) { mut v =>
+            let name = "Workspace"
+            for w in s.workspaces { if w.id == s.workspace { name = w.name.clone() } }
+            quiet_button(mut v, "workspace", "$name ⌄", false, k, .OpenMenu(.Workspace))
+            v.space()
+            icon_button(mut v, "folder", "New folder", "folder.badge.plus", k, .NewFolder(.None))
+            icon_button(mut v, "new", "New request", "plus", k, .NewRequest(.None))
+        }
+        v.row("find", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            entry(mut v, "filter", "Filter requests", s.filter, .Fill, k, ui.FACE_REGULAR, { move t => .Filter(move t) })
+        }
+        v.scroll("tree", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+            if s.filter.trim_view().is_empty() { branch(mut v, s, .None, 0, k) } else {
+                for e in s.entries {
+                    let name = app.full_name(e, s.folders)
+                    if (std.text.find_fold_from(name, s.filter.trim(), 0) ?? name.len()) < name.len() { leaf(mut v, s, e, name, 0, k) }
+                }
+            }
+            if s.entries.is_empty() { words(mut v, "none", "No requests yet", 12.5, ui.FACE_REGULAR, k.p.faint) }
+        }
+    }
+}
+
+/// The folders and requests directly inside `parent`.
+priv fn branch(mut v: ui.View<gui.Msg>, s: gui.State, parent: Option<i64>, depth: u64, k: Look) {
+    if depth > 16 { return }
+    for f in s.folders {
+        if f.parent_id != parent { continue }
+        let closed = s.closed_folders.contains(f.id)
+        let st = tree_style(mut v, false, k)
+        v.row("f${f.id}", ui.Box { h: .Fixed(27.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets { left: 7.0 + depth.to_f32() * 13.0, right: 2.0 } }) { mut v =>
+            v.on_click(.ToggleFolder(f.id))
+            words(mut v, "arrow", if closed { "›" } else { "⌄" }, 12.0, ui.FACE_REGULAR, k.p.faint)
+            short_words(mut v, "name", f.name, .Fill, 12.5, ui.FACE_MEDIUM, k.p.text)
+            icon_button(mut v, "add", "New request in ${f.name}", "plus", k, .NewRequest(.Some(f.id)))
+            icon_button(mut v, "edit", "Settings of ${f.name}", "ellipsis", k, .Show(.Folder(f.id)))
+        }
+        if !closed { branch(mut v, s, .Some(f.id), depth + 1, k) }
+    }
+    for e in s.entries { if e.folder_id == parent { leaf(mut v, s, e, e.request.title(), depth, k) } }
+}
+
+priv fn tree_style(mut v: ui.View<gui.Msg>, on: bool, k: Look) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(if on { k.p.chosen } else { k.p.hover }), pressed_bg: .Some(k.p.chosen) })
+}
+
+priv fn leaf(mut v: ui.View<gui.Msg>, s: gui.State, e: store.Entry, name: str, depth: u64, k: Look) {
+    let on = s.has_tab() && s.tabs[s.active].request_id == e.id
+    let st = tree_style(mut v, on, k)
+    v.row("r${e.id}", ui.Box { h: .Fixed(27.0), align: .Center, gap: 7.0, style: st, pad: ui.Insets { left: 7.0 + depth.to_f32() * 13.0, right: 6.0 } }) { mut v =>
+        v.on_click(.Open(e.id))
+        badge(mut v, e.request, k)
+        short_words(mut v, "name", name, .Fill, 12.5, ui.FACE_REGULAR, if on { k.p.text } else { k.p.muted })
+    }
+}
+
+priv fn badge(mut v: ui.View<gui.Msg>, r: core.Request, k: Look) {
+    let label = gui.badge_of(r)
+    let shown = if label == "DELETE" { "DEL" } else if label == "OPTIONS" { "OPT" } else if label == "PATCH" { "PAT" } else { label.clone() }
+    let color = if r.protocol is .Http { gui.method_color(r.method, k.p) } else { k.p.key }
+    short_words(mut v, "badge", shown, .Fixed(33.0), 10.0, ui.FACE_SEMIBOLD, color)
+}
+
+// Tabs and the address bar
+
+priv fn tab_bar(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let room = std.num.max(s.w - SIDEBAR - 190.0, 120.0f32)
+        let n = std.num.max(s.tabs.len(), 1u64)
+        let each = std.num.clamp(room / n.to_f32() - 2.0, 44.0f32, 190.0f32)
+        for i in 0..s.tabs.len() {
+            let on = i == s.active
+            let st = tree_style(mut v, on, k)
+            v.row("t${s.tabs[i].request_id}", ui.Box { w: .Fixed(each), h: .Fixed(28.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
+                v.on_click(.ShowTab(i))
+                short_words(mut v, "name", s.tabs[i].request.title(), .Fill, 12.5, ui.FACE_REGULAR, if on { k.p.text } else { k.p.muted })
+                if s.tabs[i].ticket is .Some(_) { ui.kit.spinner(mut v, "busy", 11.0, k.p.accent) }
+                icon_button(mut v, "close", "Close tab", "xmark", k, .CloseTab(i))
+            }
+        }
+        v.space()
+        let name = "No environment"
+        for e in s.environments { if s.environment == .Some(e.id) { name = e.name.clone() } }
+        quiet_button(mut v, "env", "${net.shorten(name, 18)} ⌄", false, k, .OpenMenu(.Environment))
+    }
+}
+
+priv fn address_bar(mut v: ui.View<gui.Msg>, t: gui.Tab, k: Look) {
+    v.row("bar", ui.Box { h: .Fixed(URL_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        quiet_button(mut v, "protocol", "${t.request.protocol.label()} ⌄", false, k, .OpenMenu(.Protocol))
+        if t.request.protocol is .Http | .Sse {
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(k.p.field), border_w: 1.0, border: .Some(k.p.line), hover_bg: .Some(k.p.hover)
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(gui.method_color(t.request.method, k.p))
+            })
+            v.button_styled("method", "${t.request.method} ⌄", st, .OpenMenu(.Method))
+        }
+        entry(mut v, "url", "Enter a URL or paste a curl command", t.request.url, .Fill, k, ui.FACE_MONO, { move x => .SetSlot { slot: .Url, text: move x } })
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        let busy = t.ticket is .Some(_)
+        let label = if busy { if t.live { "Disconnect" } else { "Cancel" } } else if t.request.protocol is .WebSocket | .Sse { "Connect" } else { "Send" }
+        main_button(mut v, "send", label, if busy { .Secondary } else { .Primary }, k, if busy { .Stop } else { .Send })
+        icon_button(mut v, "more", "More actions", "ellipsis", k, .OpenMenu(.More))
+    }
+}
+
+priv fn nothing_open(mut v: ui.View<gui.Msg>, k: Look) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        words(mut v, "title", "No request open", 15.0, ui.FACE_MEDIUM, k.p.text)
+        words(mut v, "hint", "Pick one from the sidebar, or press ⌘N for a new one.", 13.0, ui.FACE_REGULAR, k.p.muted)
+        main_button(mut v, "new", "New request", .Primary, k, .NewRequest(.None))
+    }
+}
+
+priv fn panes(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: Look) {
+    let g = gui.geometry(s)
+    if g.stacked {
+        v.col("split", ui.Box { h: .Fill }) { mut v => both_panes(mut v, s, t, g, k) }
+    } else {
+        v.row("split", ui.Box { h: .Fill }) { mut v => both_panes(mut v, s, t, g, k) }
+    }
+}
+
+priv fn both_panes(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geometry, k: Look) {
+    v.col("request", ui.Box { w: .Fixed(g.request_w), h: .Fixed(g.request_h) }) { mut v => gui.request_pane(mut v, s, t, g, k) }
+    let bar = v.style(ui.Style { bg: .Some(k.p.line), hover_bg: .Some(k.p.accent) })
+    v.rect("divider", ui.Box { w: if g.stacked { .Fill } else { .Fixed(1.0) }, h: if g.stacked { .Fixed(1.0) } else { .Fill }, style: bar })
+    v.on_drag { e => if e.kind is .Move { .Some(gui.Msg.DragSplit { x: e.x, y: e.y }) } else { .None } }
+    v.col("response", ui.Box { w: .Fixed(g.response_w), h: .Fixed(g.response_h) }) { mut v => gui.response_pane(mut v, s, t, g, k) }
+}
+
+// Menus
+
+priv fn menu_layer(mut v: ui.View<gui.Msg>, s: gui.State, menu: gui.Menu, k: Look) {
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.button_box("menu_shade", "Close menu", .Fill, .Fill, shade, .CloseMenu)
+    let items: Vec<(str, bool, gui.Msg)> = []
+    let x: f32 = SIDEBAR + PAD
+    let y: f32 = TABS_H + URL_H - 8.0
+    match menu {
+        .Protocol => for i in 0..core.PROTOCOLS.len() { items.push((core.PROTOCOLS[i].label(), s.has_tab() && s.tabs[s.active].request.protocol == core.PROTOCOLS[i], .PickProtocol(i))) }
+        .Method => {
+            x += 72.0
+            for i in 0..core.METHODS.len() { items.push((core.METHODS[i].clone(), s.has_tab() && s.tabs[s.active].request.method == core.METHODS[i], .PickMethod(i))) }
+        }
+        .Environment => {
+            x = s.w - 232.0
+            y = TABS_H - 4.0
+            items.push(("No environment", s.environment is .None, .PickEnvironment(.None)))
+            for e in s.environments { items.push((e.name.clone(), s.environment == .Some(e.id), .PickEnvironment(.Some(e.id)))) }
+            items.push(("Edit environments…", false, .Show(.Environments)))
+        }
+        .Workspace => {
+            x = 8.0
+            y = TABS_H - 4.0
+            for w in s.workspaces { items.push((w.name.clone(), w.id == s.workspace, .PickWorkspace(w.id))) }
+            items.push(("New workspace…", false, .Show(.NewWorkspace)))
+            if s.workspaces.len() > 1 { items.push(("Delete this workspace…", false, .Ask { what: "this workspace and everything in it", victim: .Workspace(s.workspace) })) }
+        }
+        .More => {
+            x = s.w - 252.0
+            items.push(("Preview", false, .Show(.Preview { text: "", problems: [] })))
+            items.push(("Copy as curl", false, .CopyCurl(false)))
+            items.push(("Copy as curl with secrets", false, .CopyCurl(true)))
+            items.push(("Duplicate", false, .Duplicate))
+            if s.has_tab() {
+                let here = s.tabs[s.active].folder_id
+                if here is .Some(_) { items.push(("Move out of its folder", false, .MoveTo(.None))) }
+                for f in s.folders { if here != .Some(f.id) { items.push(("Move to ${f.name}", false, .MoveTo(.Some(f.id)))) } }
+                items.push(("Delete…", false, .Ask { what: "the request \"${s.tabs[s.active].request.title()}\" and its history", victim: .Request(s.tabs[s.active].request_id) }))
+            }
+        }
+    }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("menu_at", ui.Box { w: .Hug, h: .Hug, style: place, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let card = v.style(ui.Style { overlay: true, bg: .Some(k.p.panel), border_w: 1.0, border: .Some(k.p.line), radius: 9.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28 })
+        v.col("menu", ui.Box { w: .Fixed(224.0), style: card, pad: ui.Insets.all(5.0), gap: 1.0 }) { mut v =>
+            for i in 0..items.len() {
+                let on = items[i].1
+                let st = v.style(ui.Style {
+                    overlay: true, radius: 5.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.sized(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                    color: .Some(k.p.text), bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen)
+                })
+                v.button_box("m$i", net.shorten(items[i].0, 32), .Fill, .Fixed(27.0), st, items[i].2.clone())
+            }
+        }
+    }
+}
+
+priv fn notice(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
+    let place = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("notice_at", ui.Box { h: .Fill, align: .Center, justify: .End, style: place, pad: ui.Insets { bottom: 22.0 } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, bg: .Some(k.p.text), color: .Some(k.p.bg), radius: 8.0, pad: ui.Insets.xy(14.0, 8.0), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+        v.text("notice", s.notice, st)
+    }
+}

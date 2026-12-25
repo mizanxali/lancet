@@ -13,7 +13,7 @@ pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoErr
 
 /// The database to open: `chosen` if given, or the usual one.
 pub fn database_path(chosen: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    if chosen.is_empty() { "${app.data_dir()?}/lancet.db" } else { app.expand_home(chosen) }
+    if chosen.is_empty() { "${app.data_dir()?}/lancet.db" } else { app.expand_home(chosen, std.sys.Env.var("HOME") ?? "") }
 }
 
 /// The PEM file with certificate authorities added in Settings. It sits next to the database.

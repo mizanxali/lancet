@@ -129,7 +129,7 @@ pub fn execute(command: lancet.Command, workspace: i64) -> u8
             let e = app.find_request(workspace, request)?
             let cancel = std.tasks.CancelSource.new()
             defer cancel.close()
-            let ready = app.prepare(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id), may_send: false }, e.request, cancel)?
+            let ready = app.prepare(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id), may_send: false, home: std.sys.Env.var("HOME") ?? "" }, e.request, cancel)?
             for p in ready.problems { std.sys.Stdio.eprintln("note: $p") }
             say("${core.to_curl(if reveal { ready.outgoing } else { ready.shown })}\n")?
             0
@@ -173,7 +173,7 @@ priv fn run(workspace: i64, name: str, env: str, include: bool, strict: bool) ->
     if e.request.protocol is .WebSocket | .Sse { return complain("${e.request.protocol.label()} requests only run in the app for now") }
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
-    let out = app.send(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id) }, e.request, cancel)?
+    let out = app.send(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id), home: std.sys.Env.var("HOME") ?? "" }, e.request, cancel)?
     if !out.problems.is_empty() {
         for p in out.problems { std.sys.Stdio.eprintln("lancet: $p") }
         return 1

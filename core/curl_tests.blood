@@ -93,3 +93,9 @@ test "printing a request and reading it back sends the same thing" {
         after.method == before.method && after.url == before.url && after.payload == before.payload && header_lines(after) == header_lines(before)
     }
 }
+
+test "a command flattened by a one-line field still parses" {
+    let c = core.parse_curl(core.unfold_curl("curl 'https://a.test' \\   -H 'A: b' \\ -d 'x=1'"))?
+    assert c.request.url == "https://a.test" && c.request.headers == [core.Pair.of("A", "b")] && c.request.body.form.len() == 1
+    assert core.looks_like_curl("  curl a.test") && !core.looks_like_curl("https://curl .se")
+}

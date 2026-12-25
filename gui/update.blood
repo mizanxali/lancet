@@ -1,0 +1,802 @@
+/// What each message does. Only small database reads and writes happen here; sending is handed
+/// to background threads through `State.jobs`.
+namespace gui
+
+/// Reads everything the sidebar and the environment menu show.
+pub fn load(mut s: gui.State) needs { sql.Db } fails { sql.Error } {
+    s.workspaces = store.workspaces()?
+    s.folders = store.folders(s.workspace)?
+    s.entries = store.requests(s.workspace)?
+    s.environments = store.environments(s.workspace)?
+    s.variables = store.variables(s.workspace)?
+    s.environment = app.pick_environment(s.workspace, "") ?? .None
+    s.light = (store.setting("theme")? ?? "dark") == "light"
+}
+
+/// Opens what was open last time, or a first request.
+pub fn restore(mut s: gui.State) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for text in (store.setting("tabs-${s.workspace}")? ?? "").split(",") {
+        let id = std.num.parse_i64(text) ?? continue
+        open_tab(mut s, id)?
+    }
+    if s.tabs.is_empty() && s.entries.is_empty() { new_request(mut s, .None)? }
+    s.active = std.num.min(std.num.parse_u64(store.setting("active-${s.workspace}")? ?? "0") ?? 0, last_tab(s))
+    gui.refit(mut s)
+}
+
+priv fn last_tab(s: gui.State) -> u64 { if s.tabs.is_empty() { 0 } else { s.tabs.len() - 1 } }
+
+priv fn remember_tabs(s: gui.State) needs { sql.Db } fails { sql.Error } {
+    store.set_setting("tabs-${s.workspace}", std.text.join(["${t.request_id}" for t in s.tabs], ","))?
+    store.set_setting("active-${s.workspace}", "${s.active}")?
+}
+
+pub fn say(mut s: gui.State, text: str, mut cmds: ui.Cmds<gui.Msg>) {
+    s.notice = text.clone()
+    s.notice_ticket += 1
+    cmds.after(std.time.millis(4_000), .HideNotice { ticket: s.notice_ticket })
+}
+
+/// Applies a message. Failures become a notice instead of stopping the app.
+pub fn update(mut s: gui.State, move msg: gui.Msg, mut cmds: ui.Cmds<gui.Msg>)
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { act(mut s, move msg, mut cmds)? } catch {
+        sql.Error.Busy => gui.say(mut s, "The database is busy. Try that again.", mut cmds)
+        std.sys.IoError { path, kind } => gui.say(mut s, "$path: ${std.text.show(kind)}", mut cmds)
+        ui.desktop.CredentialError.AccessDenied => gui.say(mut s, "The Keychain refused access.", mut cmds)
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret
+            | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => gui.say(mut s, "The Keychain couldn't do that.", mut cmds)
+        sql.Error.Connection | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
+            | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage | sql.Error.Internal => gui.say(mut s, "The database couldn't be read or written.", mut cmds)
+    }
+}
+
+priv fn act(mut s: gui.State, move msg: gui.Msg, mut cmds: ui.Cmds<gui.Msg>)
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError, ui.desktop.CredentialError } {
+    match move msg {
+        .Open(id) => { open_tab(mut s, id)?; s.panel = .None; gui.refit(mut s); remember_tabs(s)? }
+        .NewRequest(folder) => { new_request(mut s, folder)?; cmds.focus(gui.url_id()) }
+        .NewFolder(parent) => {
+            let id = store.add_folder(s.workspace, parent, "New folder")?
+            s.folders = store.folders(s.workspace)?
+            open_folder(mut s, id)
+        }
+        .ToggleFolder(id) => {
+            let at = s.closed_folders.find_index({ f => f == id })
+            if at is .Some(i) { let _ = s.closed_folders.swap_remove(i) ?? 0 } else { s.closed_folders.push(id) }
+        }
+        .Duplicate => {
+            if s.has_tab() {
+                save_tab(mut s)?
+                let r = s.tabs[s.active].request.clone()
+                r.name = "${r.title()} copy"
+                let id = store.add_request(s.workspace, s.tabs[s.active].folder_id, r)?
+                s.entries = store.requests(s.workspace)?
+                open_tab(mut s, id)?
+                gui.refit(mut s)
+            }
+            s.menu = .None
+        }
+        .MoveTo(folder) => {
+            if s.has_tab() {
+                let id = s.tabs[s.active].request_id
+                let sort: i64 = 0
+                for e in s.entries { if e.sort >= sort { sort = e.sort + 1 } }
+                store.move_request(id, folder, sort)?
+                s.tabs[s.active].folder_id = folder
+                s.entries = store.requests(s.workspace)?
+            }
+            s.menu = .None
+        }
+        .Ask { what, victim } => { s.menu = .None; s.panel = .Confirm { what, victim } }
+        .Delete(victim) => { s.panel = .None; delete(mut s, victim)? }
+        .Filter(text) => s.filter = move text
+
+        .ShowTab(at) => { save_tab(mut s)?; s.active = std.num.min(at, last_tab(s)); s.menu = .None; gui.refit(mut s); remember_tabs(s)? }
+        .CloseTab(at) => close_tab(mut s, at)?
+        .CloseActive => if !(s.panel is .None) { s.panel = .None } else { close_tab(mut s, s.active)? }
+        .StepTab(back) => if s.tabs.len() > 1 {
+            save_tab(mut s)?
+            let n = s.tabs.len()
+            s.active = if back { (s.active + n - 1) % n } else { (s.active + 1) % n }
+            gui.refit(mut s)
+        }
+
+        .SetSlot { slot, text } => set_slot(mut s, slot, move text, mut cmds)?
+        .Flip(flag) => {
+            if flag is .KeyInQuery {
+                if s.panel is .Folder(_) {
+                    if s.folder is .Some(f) { let next = f.clone(); next.shared.auth.key_in_query = !f.shared.auth.key_in_query; s.folder = .Some(next) }
+                    touch(mut s, mut cmds)
+                    return
+                }
+                if s.has_tab() { s.tabs[s.active].request.auth.key_in_query = !s.tabs[s.active].request.auth.key_in_query }
+            } else if s.has_tab() {
+                let o = s.tabs[s.active].request.options
+                if flag is .FollowRedirects { o.follow_redirects = !o.follow_redirects } else { o.keep_history = !o.keep_history }
+                s.tabs[s.active].request.options = o
+            }
+            touch(mut s, mut cmds)
+        }
+        .OpenMenu(menu) => s.menu = if s.menu == .Some(menu) { .None } else { .Some(menu) }
+        .CloseMenu => s.menu = .None
+        .PickMethod(at) => {
+            s.menu = .None
+            if s.has_tab() && at < core.METHODS.len() { s.tabs[s.active].request.method = core.METHODS[at].clone(); touch(mut s, mut cmds) }
+        }
+        .PickProtocol(at) => {
+            s.menu = .None
+            if s.has_tab() && at < core.PROTOCOLS.len() {
+                stop(mut s)
+                let p = core.PROTOCOLS[at]
+                s.tabs[s.active].request.protocol = p
+                s.tabs[s.active].section = if p is .GraphQl { .Body } else { .Params }
+                s.tabs[s.active].log = []
+                s.tabs[s.active].picked = .None
+                gui.refit(mut s)
+                touch(mut s, mut cmds)
+            }
+        }
+        .PickEnvironment(id) => {
+            s.menu = .None
+            s.environment = id
+            store.set_setting("environment-${s.workspace}", if id is .Some(env) { "$env" } else { "" })?
+        }
+        .PickWorkspace(id) => { s.menu = .None; change_workspace(mut s, id)? }
+        .SetSection(section) => if s.has_tab() { s.tabs[s.active].section = section; gui.refit(mut s) }
+        .SetBodyKind(at) => if s.has_tab() && at < core.BODY_KINDS.len() {
+            let kind = core.BODY_KINDS[at]
+            s.tabs[s.active].request.body.kind = kind
+            s.tabs[s.active].body.lang = if kind is .Json { .Json } else { .Plain }
+            if !(kind is .None) && s.tabs[s.active].request.method == "GET" { s.tabs[s.active].request.method = "POST" }
+            touch(mut s, mut cmds)
+        }
+        .SetAuthKind(at) => if at < core.AUTH_KINDS.len() {
+            if s.panel is .Folder(_) {
+                if s.folder is .Some(f) { let next = f.clone(); next.shared.auth.kind = core.AUTH_KINDS[at]; s.folder = .Some(next) }
+            } else if s.has_tab() { s.tabs[s.active].request.auth.kind = core.AUTH_KINDS[at] }
+            touch(mut s, mut cmds)
+        }
+        .Pair { table, at, edit } => { edit_table(mut s, table, at, edit); touch(mut s, mut cmds) }
+        .Part { at, edit } => { edit_part(mut s, at, edit); touch(mut s, mut cmds) }
+        .ChooseFile(part) => choose_file(mut s, part, mut cmds)
+        .Code { area, event } => gui.code_event(mut s, area, move event, mut cmds)
+        .Format => if s.has_tab() {
+            let area: gui.Area = if s.tabs[s.active].request.protocol is .GraphQl { .Variables } else { .Body }
+            let text = if area is .Body { s.tabs[s.active].body.text.clone() } else { s.tabs[s.active].variables.text.clone() }
+            match format_json(text) {
+                .Ok(pretty) => {
+                    if area is .Body { s.tabs[s.active].body.set_text(pretty) } else { s.tabs[s.active].variables.set_text(pretty) }
+                    gui.sync_text(mut s, area)
+                    touch(mut s, mut cmds)
+                }
+                .Err(why) => gui.say(mut s, "This isn't valid JSON: $why", mut cmds)
+            }
+        }
+        .Send => send(mut s, mut cmds)?
+        .Stop => stop(mut s)
+
+        .SetShown(shown) => if s.has_tab() {
+            s.tabs[s.active].shown = shown
+            if shown is .Past { s.tabs[s.active].past = store.past_of_request(s.tabs[s.active].request_id)? }
+        }
+        .OpenSearch => if s.has_tab() { s.tabs[s.active].searching = true; s.tabs[s.active].shown = .Body; gui.refit(mut s); cmds.focus(gui.search_id()) }
+        .CloseSearch => if s.has_tab() { s.tabs[s.active].searching = false; s.tabs[s.active].response.find(""); gui.refit(mut s) }
+        .Search(text) => if s.has_tab() {
+            let rows = gui.area_rows(s, .Response)
+            s.tabs[s.active].response.find(text)
+            s.tabs[s.active].response.show_match(rows)
+        }
+        .Match(back) => if s.has_tab() { let rows = gui.area_rows(s, .Response); s.tabs[s.active].response.go_to_match(back, rows) }
+        .SaveBody => save_body(mut s, mut cmds)?
+        .CopyBody => if s.has_tab() { gui.copy(mut s, s.tabs[s.active].response.text.clone(), mut cmds) }
+        .CopyText(text) => gui.copy(mut s, move text, mut cmds)
+        .ShowPast(id) => show_past(mut s, id)?
+        .SetDraft(text) => if s.has_tab() { s.tabs[s.active].draft = move text }
+        .SendDraft => if s.has_tab() && s.tabs[s.active].live && !s.tabs[s.active].draft.is_empty() {
+            if s.tabs[s.active].ticket is .Some(ticket) { s.commands.push((ticket, net.StreamCommand.Text(std.mem.take(mut s.tabs[s.active].draft)))) }
+        }
+        .PickEvent(at) => if s.has_tab() { pick_event(mut s, at) }
+
+        .Show(panel) => { s.menu = .None; show_panel(mut s, move panel, mut cmds)? }
+        .Dismiss => {
+            if s.panel is .None {
+                if s.menu is .Some(_) { s.menu = .None } else if s.has_tab() && s.tabs[s.active].searching { s.tabs[s.active].searching = false; gui.refit(mut s) }
+                return
+            }
+            save_folder(mut s)?
+            s.secrets = Map.new()
+            s.panel = .None
+            s.menu = .None
+        }
+        .PaletteText(text) => { s.entry = move text; s.palette_at = 0 }
+        .PaletteMove(back) => {
+            let n = gui.palette(s).len()
+            if n > 0 { s.palette_at = if back { (s.palette_at + n - 1) % n } else { (s.palette_at + 1) % n } }
+        }
+        .PaletteRun(at) => {
+            let items = gui.palette(s)
+            let i = at ?? s.palette_at
+            s.panel = .None
+            if i < items.len() { cmds.send(items[i].msg.clone()) }
+        }
+        .CopyCurl(reveal) => copy_curl(mut s, reveal, mut cmds)?
+        .PasteCurl => { s.menu = .None; paste_curl(mut s, gui.pasted(s), mut cmds)? }
+        .LoadSchema => if s.has_tab() { start(mut s, .Schema { ctx: context(s), request: s.tabs[s.active].request.clone() }) }
+        .PickType(name) => if s.has_tab() { s.tabs[s.active].schema_type = move name }
+        .UseField { operation, field } => if s.has_tab() && s.tabs[s.active].schema is .Some(schema) {
+            let draft = schema.draft(operation, field)
+            s.tabs[s.active].query.set_text(draft.query)
+            if !draft.variables.is_empty() { s.tabs[s.active].variables.set_text(draft.variables) }
+            gui.sync_text(mut s, .Query)
+            gui.sync_text(mut s, .Variables)
+            s.panel = .None
+            touch(mut s, mut cmds)
+        }
+
+        .NewEnvironment => {
+            let id = store.add_environment(s.workspace, "New environment")?
+            s.environments = store.environments(s.workspace)?
+            s.env_row = .Some(id)
+            if s.environment is .None { s.environment = .Some(id); store.set_setting("environment-${s.workspace}", "$id")? }
+        }
+        .PickEnvironmentRow(id) => s.env_row = id
+        .RenameEnvironment { id, name } => {
+            store.rename_environment(id, name)?
+            s.environments = store.environments(s.workspace)?
+        }
+        .NewVariable => {
+            let _ = store.add_variable(s.workspace, s.env_row, "", "", false)?
+            s.variables = store.variables(s.workspace)?
+        }
+        .Variable { id, edit } => edit_variable(mut s, id, edit)?
+        .DropCookie(id) => { store.delete_cookie(id)?; s.cookies = store.cookies(s.workspace)? }
+        .ClearCookies => { store.clear_cookies(s.workspace)?; s.cookies = [] }
+        .ClearHistory => {
+            store.clear_past(s.workspace)?
+            for t in mut s.tabs { t.past = [] }
+            gui.say(mut s, "History cleared.", mut cmds)
+        }
+        .SetEntry(text) => s.entry = move text
+        .AddWorkspace => if !s.entry.trim_view().is_empty() {
+            let id = store.add_workspace(s.entry.trim())?
+            s.panel = .None
+            change_workspace(mut s, id)?
+        }
+        .SetTheme(light) => { s.light = light; store.set_setting("theme", if light { "light" } else { "dark" })? }
+        .AddCertificate => add_certificate(mut s, mut cmds)?
+        .ClearCertificates => {
+            std.sys.Fs.write(app.roots_path(s.database), [])?
+            s.certificates = 0
+        }
+
+        .News => {}
+        .Save => { s.saving = false; save_tab(mut s)?; save_folder(mut s)? }
+        .Resized(info) => { s.w = info.w; s.h = info.h; gui.refit(mut s) }
+        .DragSplit { x, y } => {
+            let g = gui.geometry(s)
+            let share = if g.stacked { (y - TABS_H - URL_H) / (g.request_h + g.response_h) } else { (x - SIDEBAR) / g.main_w }
+            s.split = std.num.clamp(share, 0.15f32, 0.85f32)
+            gui.refit(mut s)
+        }
+        .HideNotice(ticket) => if ticket == s.notice_ticket { s.notice = "" }
+        .FocusUrl => cmds.focus(gui.url_id())
+    }
+}
+
+/// Marks the open request as changed and saves it shortly.
+pub fn touch(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) {
+    if s.has_tab() { s.tabs[s.active].unsaved = true }
+    if !s.saving {
+        s.saving = true
+        cmds.after(std.time.millis(400), .Save)
+    }
+}
+
+/// Writes every changed request to the database.
+pub fn save_tab(mut s: gui.State) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for t in mut s.tabs {
+        if !t.unsaved { continue }
+        store.save_request(t.request_id, t.request)?
+        t.unsaved = false
+        for e in mut s.entries { if e.id == t.request_id { e.request = t.request.clone() } }
+    }
+}
+
+priv fn save_folder(mut s: gui.State) needs { sql.Db } fails { sql.Error } {
+    if s.folder is .Some(f) {
+        store.save_folder(f)?
+        s.folders = store.folders(s.workspace)?
+    }
+}
+
+priv fn open_folder(mut s: gui.State, id: i64) {
+    for f in s.folders { if f.id == id { s.folder = .Some(f.clone()); s.panel = .Folder(id) } }
+}
+
+priv fn open_tab(mut s: gui.State, id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    save_tab(mut s)?
+    if s.tabs.find_index({ t => t.request_id == id }) is .Some(at) { s.active = at; return }
+    let .Some(e) = store.request(id)? else { return }
+    let t = gui.Tab.of(e)
+    t.past = store.past_of_request(id)?
+    s.tabs.push(move t)
+    s.active = s.tabs.len() - 1
+    // The last response is still useful, so show it straight away.
+    if !s.tabs[s.active].past.is_empty() { show_past(mut s, s.tabs[s.active].past[0].id)?; s.tabs[s.active].shown = .Body }
+}
+
+priv fn new_request(mut s: gui.State, folder: Option<i64>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = store.add_request(s.workspace, folder, core.Request {})?
+    s.entries = store.requests(s.workspace)?
+    open_tab(mut s, id)?
+    s.panel = .None
+    s.menu = .None
+    gui.refit(mut s)
+    remember_tabs(s)?
+}
+
+/// Closes a tab. A request that was never filled in goes with it.
+priv fn close_tab(mut s: gui.State, at: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if at >= s.tabs.len() { return }
+    save_tab(mut s)?
+    if s.tabs[at].ticket is .Some(ticket) { s.stops.push(ticket) }
+    let id = s.tabs[at].request_id
+    let blank = s.tabs[at].request == core.Request {}
+    let _ = try s.tabs.remove(at)
+    if blank { store.delete_request(id)?; s.entries = store.requests(s.workspace)? }
+    if s.active > at || s.active >= s.tabs.len() { s.active = if s.active == 0 { 0 } else { s.active - 1 } }
+    gui.refit(mut s)
+    remember_tabs(s)?
+}
+
+priv fn delete(mut s: gui.State, victim: gui.Victim) needs { sql.Db, std.sys.Clock, ui.desktop.CredentialHost } fails { sql.Error, ui.desktop.CredentialError } {
+    match victim {
+        .Request(id) => store.delete_request(id)?
+        .Folder(id) => { store.delete_folder(id)?; s.folder = .None }
+        .Environment(id) => {
+            for v in s.variables { if v.environment_id == .Some(id) { app.delete_variable(v)? } }
+            store.delete_environment(id)?
+            if s.environment == .Some(id) { s.environment = .None }
+            s.env_row = .None
+            s.panel = .Environments
+        }
+        .Workspace(id) => {
+            if s.workspaces.len() < 2 { return }
+            for v in store.variables(id)? { app.delete_variable(v)? }
+            store.delete_workspace(id)?
+            for w in s.workspaces { if w.id != id { return change_workspace(mut s, w.id)? } }
+        }
+    }
+    s.folders = store.folders(s.workspace)?
+    s.entries = store.requests(s.workspace)?
+    s.environments = store.environments(s.workspace)?
+    s.variables = store.variables(s.workspace)?
+    let i: u64 = 0
+    while i < s.tabs.len() {
+        let id = s.tabs[i].request_id
+        if s.entries.any({ e => e.id == id }) { i += 1; continue }
+        if s.tabs[i].ticket is .Some(ticket) { s.stops.push(ticket) }
+        let _ = try s.tabs.remove(i)
+        if s.active > i { s.active -= 1 }
+    }
+    s.active = std.num.min(s.active, last_tab(s))
+    gui.refit(mut s)
+    remember_tabs(s)?
+}
+
+priv fn change_workspace(mut s: gui.State, id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    save_tab(mut s)?
+    remember_tabs(s)?
+    for t in s.tabs { if t.ticket is .Some(ticket) { s.stops.push(ticket) } }
+    s.workspace = id
+    s.tabs = []
+    s.active = 0
+    s.folder = .None
+    s.env_row = .None
+    store.set_setting("workspace", "$id")?
+    gui.load(mut s)?
+    gui.restore(mut s)?
+}
+
+priv fn set_slot(mut s: gui.State, slot: gui.Slot, move text: str, mut cmds: ui.Cmds<gui.Msg>)
+    needs { sql.Db, std.sys.Clock, ui.WindowHost } fails { sql.Error } {
+    if s.panel is .Folder(_) {
+        if s.folder is .Some(f) {
+            let next = f.clone()
+            if slot is .Name { next.name = move text } else { set_auth(mut next.shared.auth, slot, move text) }
+            s.folder = .Some(next)
+        }
+        return touch(mut s, mut cmds)
+    }
+    if !s.has_tab() { return }
+    let i = s.active
+    match slot {
+        .Url => {
+            // Pasting a curl command into the address bar is the quickest way in.
+            if core.looks_like_curl(text) { return paste_curl(mut s, move text, mut cmds)? }
+            s.tabs[i].request.url = move text
+        }
+        .Name => s.tabs[i].request.name = move text
+        .File => s.tabs[i].request.body.file = move text
+        .Operation => s.tabs[i].request.graphql.operation = move text
+        .Timeout => {
+            let ms = if text.trim_view().is_empty() { 0 } else { std.num.parse_u64(text.trim()) ?? return }
+            s.tabs[i].request.options.timeout_ms = ms
+        }
+        _ => set_auth(mut s.tabs[i].request.auth, slot, move text)
+    }
+    touch(mut s, mut cmds)
+}
+
+priv fn set_auth(mut a: core.Auth, slot: gui.Slot, move text: str) {
+    match slot {
+        .User => a.user = move text
+        .Password => a.password = move text
+        .Token => a.token = move text
+        .KeyName => a.key_name = move text
+        .KeyValue => a.key_value = move text
+        _ => {}
+    }
+}
+
+/// Changes one row. The table always shows a blank row at the end; typing in it adds a pair.
+priv fn edit_pairs(mut pairs: Vec<core.Pair>, at: u64, edit: gui.PairEdit) {
+    if edit is .Remove { if at < pairs.len() { let _ = try pairs.remove(at) }; return }
+    if at >= pairs.len() {
+        if edit is .Toggle | .Kind { return }
+        pairs.push(core.Pair { name: "", value: "" })
+    }
+    let i = std.num.min(at, pairs.len() - 1)
+    match edit {
+        .Name(text) => pairs[i].name = text.clone()
+        .Value(text) => pairs[i].value = text.clone()
+        .Toggle => pairs[i].enabled = !pairs[i].enabled
+        .Remove | .Kind => {}
+    }
+}
+
+priv fn edit_table(mut s: gui.State, table: gui.Table, at: u64, edit: gui.PairEdit) {
+    if table is .FolderHeaders | .FolderVars {
+        if s.folder is .Some(f) {
+            let next = f.clone()
+            if table is .FolderHeaders { edit_pairs(mut next.shared.headers, at, edit) } else { edit_pairs(mut next.shared.vars, at, edit) }
+            s.folder = .Some(next)
+        }
+        return
+    }
+    if !s.has_tab() { return }
+    let i = s.active
+    match table {
+        .Params => edit_pairs(mut s.tabs[i].request.params, at, edit)
+        .Headers => edit_pairs(mut s.tabs[i].request.headers, at, edit)
+        .Vars => edit_pairs(mut s.tabs[i].request.vars, at, edit)
+        .Form => edit_pairs(mut s.tabs[i].request.body.form, at, edit)
+        .FolderHeaders | .FolderVars => {}
+    }
+}
+
+priv fn edit_part(mut s: gui.State, at: u64, edit: gui.PairEdit) {
+    if !s.has_tab() { return }
+    let i = s.active
+    let n = s.tabs[i].request.body.parts.len()
+    if edit is .Remove { if at < n { let _ = try s.tabs[i].request.body.parts.remove(at) }; return }
+    if at >= n {
+        if edit is .Toggle { return }
+        s.tabs[i].request.body.parts.push(core.Part { name: "", value: "" })
+    }
+    let k = std.num.min(at, s.tabs[i].request.body.parts.len() - 1)
+    match edit {
+        .Name(text) => s.tabs[i].request.body.parts[k].name = text.clone()
+        .Value(text) => s.tabs[i].request.body.parts[k].value = text.clone()
+        .Toggle => s.tabs[i].request.body.parts[k].enabled = !s.tabs[i].request.body.parts[k].enabled
+        .Kind => s.tabs[i].request.body.parts[k].is_file = !s.tabs[i].request.body.parts[k].is_file
+        .Remove => {}
+    }
+}
+
+priv fn choose_file(mut s: gui.State, part: Option<u64>, mut cmds: ui.Cmds<gui.Msg>) needs { ui.desktop.Host } {
+    if !s.has_tab() { return }
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a file to send") }) ?? .None
+    let .Some(paths) = picked else { return }
+    if paths.is_empty() { return }
+    let i = s.active
+    if part is .Some(at) {
+        if at >= s.tabs[i].request.body.parts.len() { s.tabs[i].request.body.parts.push(core.Part { name: "file", value: "", is_file: true }) }
+        let k = std.num.min(at, s.tabs[i].request.body.parts.len() - 1)
+        s.tabs[i].request.body.parts[k].value = paths[0].clone()
+        s.tabs[i].request.body.parts[k].is_file = true
+    } else { s.tabs[i].request.body.file = paths[0].clone() }
+    touch(mut s, mut cmds)
+}
+
+/// Pretty-prints JSON that may hold templates outside its strings, by hiding them while it does.
+pub fn format_json(text: str) -> Result<str, str> {
+    let plain: str = ""
+    let hidden: Vec<(str, str)> = []
+    let quoted = false
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '{' && at + 1 < text.len() && text.byte(at + 1) == '{' && core.end_of_template(text, at + 2) is .Some(close) {
+            let mark = if quoted { "@@${hidden.len()}@@" } else { "\"@@${hidden.len()}@@\"" }
+            plain.push(text[from..at])
+            plain.push(mark)
+            hidden.push((mark, core.cut(text, at, close + 2)))
+            at = close + 2
+            from = at
+            continue
+        }
+        if quoted && c == '\\' { at += 2; continue }
+        if c == '"' { quoted = !quoted }
+        at += 1
+    }
+    plain.push(text[from..])
+    try {
+        let pretty = std.json.format_pretty(plain)?
+        for h in hidden { pretty = pretty.replace(h.0, h.1) }
+        .Ok(pretty)
+    } catch { bad => .Err(bad.format_in(plain)) }
+}
+
+priv fn context(s: gui.State) -> app.Context {
+    let t = s.tabs[s.active].request_id
+    app.Context { place: s.place(s.tabs[s.active].folder_id), request_id: .Some(t), home: s.home.clone() }
+}
+
+/// Hands work to the background and remembers which tab is waiting for it.
+priv fn start(mut s: gui.State, move job: gui.Job) needs { ui.desktop.CredentialHost } {
+    for v in s.variables {
+        if v.secret && !s.vault.contains(v.account) { if app.secret_value(v) is .Some(value) { s.vault.insert(v.account.clone(), value) } }
+    }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    s.jobs.push((ticket, move job))
+    s.tabs[s.active].ticket = .Some(ticket)
+}
+
+priv fn send(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { sql.Db, std.sys.Clock, ui.desktop.CredentialHost } fails { sql.Error } {
+    if !s.has_tab() { return }
+    if s.tabs[s.active].ticket is .Some(_) { stop(mut s); return }
+    save_tab(mut s)?
+    save_folder(mut s)?
+    let i = s.active
+    let r = s.tabs[i].request.clone()
+    s.tabs[i].problems = []
+    s.tabs[i].started = std.sys.Clock.wall().ns
+    if r.protocol is .Sse | .WebSocket {
+        s.tabs[i].log = []
+        s.tabs[i].picked = .None
+        s.tabs[i].outcome = .None
+        start(mut s, .Stream { ctx: context(s), request: move r })
+    } else {
+        s.tabs[i].shown = if s.tabs[i].shown is .Past { .Body } else { s.tabs[i].shown }
+        start(mut s, .Send { ctx: context(s), request: move r, cols: gui.area_cols(s, .Response) })
+    }
+}
+
+priv fn stop(mut s: gui.State) {
+    if s.has_tab() && s.tabs[s.active].ticket is .Some(ticket) { s.stops.push(ticket) }
+}
+
+/// Takes in what a background thread reported.
+pub fn hear(mut s: gui.State, move news: gui.News, mut cmds: ui.Cmds<gui.Msg>) needs { sql.Db, std.sys.Clock } {
+    let i = s.tabs.find_index({ t => t.ticket == .Some(news.ticket) }) ?? return
+    match move news.report {
+        .Done { outcome, response } => {
+            s.tabs[i].ticket = .None
+            if !outcome.problems.is_empty() { s.tabs[i].problems = outcome.problems.clone(); return }
+            if outcome.detail.failure is .Some(f) && f.kind == net.FailKind.Cancelled { return }
+            s.tabs[i].response = move response
+            s.tabs[i].outcome = .Some(move outcome)
+            if i == s.active { gui.refit(mut s) }
+            s.tabs[i].past = store.past_of_request(s.tabs[i].request_id) ?? []
+            s.cookies = store.cookies(s.workspace) ?? []
+        }
+        .Failed(why) => {
+            s.tabs[i].ticket = .None
+            s.tabs[i].live = false
+            s.tabs[i].problems = [move why]
+        }
+        .Schema(schema) => {
+            s.tabs[i].ticket = .None
+            s.tabs[i].schema_type = schema.query.clone()
+            s.tabs[i].schema = .Some(move schema)
+        }
+        .Over => { s.tabs[i].ticket = .None; s.tabs[i].live = false }
+        .Event(event) => {
+            let at = std.sys.Clock.wall().ns
+            let line: gui.LogLine = match event {
+                .Opened(hop) => {
+                    s.tabs[i].live = true
+                    gui.LogLine { at, kind: "open", text: "Connected to ${hop.url}" }
+                }
+                .Message { event: name, text, .. } => gui.LogLine { at, kind: if name.is_empty() { "in" } else { name.clone() }, text: text.clone() }
+                .Binary(bytes) => gui.LogLine { at, kind: "in", text: "${bytes.len()} bytes: ${hex_preview(bytes)}" }
+                .Sent(text) => gui.LogLine { at, kind: "out", text: text.clone() }
+                .Ping => gui.LogLine { at, kind: "ping", text: "" }
+                .Pong => gui.LogLine { at, kind: "pong", text: "" }
+                .Retrying { delay_ms, why } => { s.tabs[i].live = false; gui.LogLine { at, kind: "retry", text: "$why. Trying again in $delay_ms ms." } }
+                .Closed { code, reason } => {
+                    s.tabs[i].live = false
+                    gui.LogLine { at, kind: "close", text: "Closed${if code > 0 { " with code $code" } else { "" }}${if reason.is_empty() { "" } else { ": $reason" }}" }
+                }
+                .Failed(f) => { s.tabs[i].live = false; gui.LogLine { at, kind: "error", text: f.message.clone() } }
+            }
+            s.tabs[i].log.push(move line)
+            // A busy stream would otherwise grow without end.
+            if s.tabs[i].log.len() > 2_000 {
+                let _ = try s.tabs[i].log.remove(0)
+                if s.tabs[i].picked is .Some(p) { s.tabs[i].picked = if p == 0 { .None } else { .Some(p - 1) } }
+            }
+        }
+    }
+}
+
+priv fn hex_preview(bytes: Vec<u8>) -> str {
+    let out: str = ""
+    for i in 0..std.num.min(bytes.len(), 32u64) { std.text.push_hex_u64(mut out, bytes[i].to_u64(), 2); out.push(" ") }
+    out
+}
+
+/// The text to show for a body: JSON laid out, anything else as it came.
+pub fn display_text(body: Vec<u8>, lang: gui.Lang) -> str {
+    let text = std.text.from_utf8_lossy(body)
+    if lang is .Json { return std.json.format_pretty(text) ?? text }
+    // Control characters would draw as nothing or as boxes, so binary data gets a summary.
+    let odd: u64 = 0
+    let look = std.num.min(body.len(), 4096u64)
+    for i in 0..look { if body[i] < 9 || (body[i] > 13 && body[i] < 32) { odd += 1 } }
+    if odd * 20 > look { return "Binary data, ${app.show_size(body.len())}. Use Save to keep it.\n\n${hex_preview(body)}" }
+    text
+}
+
+priv fn show_past(mut s: gui.State, id: i64) needs { sql.Db } fails { sql.Error } {
+    if !s.has_tab() { return }
+    let i = s.active
+    let at = s.tabs[i].past.find_index({ p => p.id == id }) ?? return
+    let .Some(out) = app.reopen(s.tabs[i].past[at])? else { return }
+    let lang = gui.lang_for(out.header("Content-Type"))
+    s.tabs[i].response = gui.Code.new(gui.display_text(out.body, lang), lang, true, gui.area_cols(s, .Response))
+    s.tabs[i].outcome = .Some(move out)
+    s.tabs[i].problems = []
+    s.tabs[i].shown = .Body
+}
+
+priv fn pick_event(mut s: gui.State, at: u64) {
+    let i = s.active
+    if at >= s.tabs[i].log.len() { return }
+    s.tabs[i].picked = .Some(at)
+    let text = s.tabs[i].log[at].text.clone()
+    let pretty = std.json.format_pretty(text) ?? text.clone()
+    s.tabs[i].response = gui.Code.new(pretty, if pretty.starts_with("{") || pretty.starts_with("[") { .Json } else { .Plain }, true, gui.area_cols(s, .Response))
+}
+
+priv fn save_body(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { ui.desktop.Host, std.sys.Fs } fails { std.sys.IoError } {
+    if !s.has_tab() { return }
+    let .Some(out) = s.tabs[s.active].outcome else { return }
+    let kind = out.header("Content-Type")
+    let name = if kind.contains("json") { "response.json" } else if kind.contains("html") { "response.html" } else if kind.contains("png") { "response.png" } else { "response.txt" }
+    let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save response"), default_name: .Some(name) }) ?? .None
+    if picked is .Some(path) {
+        std.sys.Fs.write(path, out.body.clone())?
+        gui.say(mut s, "Saved to $path", mut cmds)
+    }
+}
+
+pub fn copy(mut s: gui.State, move text: str, mut cmds: ui.Cmds<gui.Msg>) needs { ui.WindowHost } {
+    if text.is_empty() { return }
+    if s.window != 0 { let _ = ui.WindowHost.clipboard_write(s.window, std.bytes.of_str(text)) }
+    gui.say(mut s, "Copied", mut cmds)
+}
+
+/// The clipboard's text, or nothing.
+pub fn pasted(s: gui.State) -> str needs { ui.WindowHost } {
+    if s.window == 0 { return "" }
+    let none: Vec<u8> = []
+    let size = ui.WindowHost.clipboard_read(s.window, mut none)
+    if size == 0 || size > 16_777_216 { return "" }
+    let out = Vec.filled<u8>(size, 0)
+    let read = ui.WindowHost.clipboard_read(s.window, mut out)
+    out.truncate(std.num.min(read, size))
+    std.text.from_utf8_lossy(out).replace("\r\n", "\n")
+}
+
+priv fn show_panel(mut s: gui.State, move panel: gui.Panel, mut cmds: ui.Cmds<gui.Msg>)
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.entry = ""
+    s.palette_at = 0
+    match panel {
+        .Palette => cmds.focus(gui.palette_id())
+        .Environments => {
+            s.env_row = s.environment
+            s.secrets = Map.new()
+            for v in s.variables { if v.secret { s.secrets.insert(v.id, app.secret_value(v) ?? "") } }
+        }
+        .Cookies => s.cookies = store.cookies(s.workspace)?
+        .Settings => s.certificates = net.pem_certificates(std.text.from_utf8_lossy(std.sys.Fs.read(app.roots_path(s.database)) ?? [])).len()
+        .Folder(id) => { open_folder(mut s, id); return }
+        .Preview { .. } => {
+            if !s.has_tab() { return }
+            let ready = prepared(s)?
+            s.panel = .Preview { text: core.to_curl(ready.shown), problems: ready.problems.clone() }
+            return
+        }
+        .Schema => if s.has_tab() && s.tabs[s.active].schema is .None { start(mut s, .Schema { ctx: context(s), request: s.tabs[s.active].request.clone() }) }
+        .None | .Confirm { .. } | .NewWorkspace => {}
+    }
+    s.panel = move panel
+}
+
+priv fn prepared(s: gui.State) -> app.Ready
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let ctx = context(s)
+    ctx.may_send = false
+    app.prepare(ctx, s.tabs[s.active].request, cancel)?
+}
+
+priv fn copy_curl(mut s: gui.State, reveal: bool, mut cmds: ui.Cmds<gui.Msg>)
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    s.menu = .None
+    if !s.has_tab() { return }
+    let ready = prepared(s)?
+    gui.copy(mut s, core.to_curl(if reveal { ready.outgoing } else { ready.shown }), mut cmds)
+    gui.say(mut s, if reveal { "Copied as curl, secrets included" } else { "Copied as curl, secrets hidden" }, mut cmds)
+}
+
+/// Turns a curl command into a request: in place if the open one is still blank, or else a new one.
+priv fn paste_curl(mut s: gui.State, move text: str, mut cmds: ui.Cmds<gui.Msg>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let parsed = try { core.parse_curl(core.unfold_curl(text))? } catch {
+        core.CurlError { message } => return gui.say(mut s, "That isn't a curl command: $message", mut cmds)
+    }
+    if !s.has_tab() || !(s.tabs[s.active].request == core.Request {}) { new_request(mut s, .None)? }
+    let i = s.active
+    let entry = store.Entry { id: s.tabs[i].request_id, folder_id: s.tabs[i].folder_id, sort: 0, request: parsed.request.clone() }
+    s.tabs[i] = gui.Tab.of(entry)
+    gui.refit(mut s)
+    touch(mut s, mut cmds)
+    gui.say(mut s, if parsed.warnings.is_empty() { "Imported from curl" } else { parsed.warnings[0].clone() }, mut cmds)
+}
+
+priv fn edit_variable(mut s: gui.State, id: i64, edit: gui.PairEdit) needs { sql.Db, ui.desktop.CredentialHost } fails { sql.Error, ui.desktop.CredentialError } {
+    let at = s.variables.find_index({ v => v.id == id }) ?? return
+    let v = s.variables[at].clone()
+    // For a secret, the real value lives beside the row, never in it.
+    if v.secret { v.value = s.secrets.get_cloned(id) ?? "" }
+    match edit {
+        .Remove => {
+            app.delete_variable(v)?
+            let _ = s.secrets.remove(id)
+            s.variables = store.variables(s.workspace)?
+            return
+        }
+        .Name(text) => v.name = text.clone()
+        .Value(text) => v.value = text.clone()
+        .Toggle => v.enabled = !v.enabled
+        .Kind => v.secret = !v.secret
+    }
+    app.save_variable(v)?
+    let _ = s.vault.remove(v.account)
+    if v.secret { s.secrets.insert(id, v.value.clone()); v.value = "" } else { let _ = s.secrets.remove(id) }
+    s.variables[at] = move v
+}
+
+priv fn add_certificate(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { ui.desktop.Host, std.sys.Fs } fails { std.sys.IoError } {
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a CA certificate (PEM)") }) ?? .None
+    let .Some(paths) = picked else { return }
+    if paths.is_empty() { return }
+    let pem = std.text.from_utf8_lossy(std.sys.Fs.read(paths[0])?)
+    if net.pem_certificates(pem).is_empty() { return gui.say(mut s, "There is no PEM certificate in that file.", mut cmds) }
+    let path = app.roots_path(s.database)
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+    all.push("\n")
+    all.push(pem)
+    std.sys.Fs.write(path, std.bytes.of_str(all))?
+    s.certificates = net.pem_certificates(all).len()
+    gui.say(mut s, "Certificate added. It applies from the next request.", mut cmds)
+}

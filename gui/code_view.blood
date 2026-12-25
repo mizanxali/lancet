@@ -1,0 +1,206 @@
+/// Drawing a `Code` and turning mouse and keyboard events into edits.
+namespace gui
+
+pub fn mono() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MONO) }
+
+pub fn url_id() -> ui.Id { ui.key("root").child("main").child("bar").child("url") }
+
+pub fn search_id() -> ui.Id { gui.pane_id("response").child("search").child("needle") }
+
+pub fn palette_id() -> ui.Id { ui.key("root").child("modal").child("card").child("entry") }
+
+pub fn pane_id(name: str) -> ui.Id { ui.key("root").child("main").child("split").child(name) }
+
+priv fn tone_color(tone: gui.Tone, p: gui.Palette) -> ui.Color {
+    match tone {
+        .Plain => p.text
+        .Key => p.key
+        .String => p.string
+        .Number => p.number
+        .Word => p.word
+        .Mark => p.muted
+        .Comment => p.faint
+        .Template => p.accent
+    }
+}
+
+/// Draws `c` in a box of exactly `w` by `h`.
+pub fn code_area(mut v: ui.View<gui.Msg>, key: str, label: str, c: gui.Code, area: gui.Area, w: f32, h: f32, cell: f32, p: gui.Palette) {
+    let st = v.style(ui.Style { clip_children: true, bg: .Some(p.bg) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v => paint_code(mut v, c, w, h, cell, p) }
+    v.describe(0, label)
+    let selecting = c.selecting
+    let read_only = c.read_only
+    v.on_input { move e => reply_to(move e, area, selecting, read_only) }
+}
+
+/// Decides which events the text area wants. The rest go on to shortcuts and scrolling.
+priv fn reply_to(move e: ui.InputEvent, area: gui.Area, selecting: bool, read_only: bool) -> ui.Reply<gui.Msg> {
+    let event: gui.CodeEvent = match e.kind {
+        .Down { button, clicks } => if button is .Left { .Down { x: e.x, y: e.y, clicks, extend: e.mods.shift } } else { return .Pass }
+        .Move => if selecting { .Drag { x: e.x, y: e.y } } else { return .Pass }
+        .Up { .. } | .Cancel => .Up
+        .Wheel { dy, precise, .. } => .Wheel { dy: if precise { dy } else { dy * ROW_H * 3.0 } }
+        .Key { key, .. } => {
+            if key is .Space { if read_only || e.mods.cmd { return .Pass } else { return .Send(.Code { area, event: .Text(" ") }) } }
+            let edit = gui.edit_for(key, e.mods, read_only) ?? return .Pass
+            .Edit { edit, extend: e.mods.shift }
+        }
+        .Text { text } => if read_only { return .Pass } else { .Text(text.clone()) }
+        .Composing { text, .. } => if read_only { return .Pass } else { .Composing(text.clone()) }
+        .Focus => .Focus
+        .Blur => .Blur
+        _ => return .Pass
+    }
+    .Send(.Code { area, event: move event })
+}
+
+priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f32, p: gui.Palette) {
+    let first = c.top.to_u64()
+    let shift = (c.top - first.to_f32()) * ROW_H
+    let shown = (h / ROW_H).to_u64() + 2
+    let (from, to) = c.span()
+    let last = std.num.min(first + shown, c.row_count())
+    // Fills first: they go under the text.
+    for r in first..last {
+        let y = (r - first).to_f32() * ROW_H - shift
+        let start = c.row_start(r)
+        let end = c.row_end(r)
+        if from != to && from <= end && to >= start {
+            let a = if from > start { c.col_of(from) } else { 0 }
+            let b = if to <= end { c.col_in(r, to) } else { c.col_in(r, end) + 1 }
+            mark(mut v, GUTTER + a.to_f32() * cell, y, std.num.max((b - std.num.min(a, b)).to_f32() * cell, 2.0f32), p.selection)
+        }
+        if !c.needle.is_empty() {
+            for hit in c.hits_in(start, end) {
+                let a = c.col_in(r, std.num.max(hit, start))
+                let b = c.col_in(r, std.num.min(hit + c.needle.len(), end))
+                let current = c.found[c.found_at] == hit
+                mark(mut v, GUTTER + a.to_f32() * cell, y, (b - std.num.min(a, b)).to_f32() * cell, if current { p.hit_now } else { p.hit })
+            }
+        }
+    }
+    if c.focused && !c.read_only {
+        let row = c.row_of(c.caret)
+        if row >= first && row < last {
+            let x = GUTTER + (c.col_of(c.caret) + gui.text_cells(c.composing)).to_f32() * cell
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (row - first).to_f32() * ROW_H - shift + 1.0, 1.5, ROW_H - 2.0), fill: p.accent })
+        }
+    }
+    let rows = c.row_count().to_f32()
+    let fits = h / ROW_H
+    if rows > fits {
+        let bar = std.num.max(h * fits / rows, 24.0f32)
+        let y = (h - bar) * c.top / std.num.max(rows - fits.floor(), 1.0f32)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - 7.0, std.num.min(y, h - bar), 4.0, bar), fill: p.scrollbar, radius: 2.0 })
+    }
+    let font = gui.mono()
+    for r in first..last {
+        let y = (r - first).to_f32() * ROW_H - shift
+        if !c.is_wrapped(r) {
+            let label = "${c.line_of(r)}"
+            write(mut v, label, GUTTER - 14.0 - label.len().to_f32() * cell, y, cell, p.faint, font)
+        }
+        let start = c.row_start(r)
+        let row_text: view str = c.text[start..c.row_end(r)]
+        let col: u64 = 0
+        let at: u64 = 0
+        for t in gui.row_tokens(c, r) {
+            let piece: view str = row_text[at..t.to]
+            if t.tone != .Plain || !piece.trim_view().is_empty() {
+                write(mut v, piece, GUTTER + col.to_f32() * cell, y, cell, tone_color(t.tone, p), font)
+            }
+            col += gui.text_cells(piece)
+            at = t.to
+        }
+    }
+    if !c.composing.is_empty() {
+        let row = c.row_of(c.caret)
+        if row >= first { write(mut v, c.composing, GUTTER + c.col_of(c.caret).to_f32() * cell, (row - first).to_f32() * ROW_H - shift, cell, p.accent, font) }
+    }
+}
+
+priv fn mark(mut v: ui.View<gui.Msg>, x: f32, y: f32, w: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, ROW_H), fill, radius: 2.0 })
+}
+
+priv fn write(mut v: ui.View<gui.Msg>, text: str, x: f32, y: f32, cell: f32, color: ui.Color, font: ui.Font) {
+    let w = gui.text_cells(text).to_f32() * cell + cell
+    // Tabs have no width in most fonts, so they are drawn as the space they stand for.
+    let _ = v.paint_text(if text.contains("\t") { text.replace("\t", "    ") } else { text }, ui.PaintText { at: ui.Rect.new(x, y + 1.0, w, ROW_H), color, font })
+}
+
+/// What an event does to a text area.
+pub fn code_event(mut s: gui.State, area: gui.Area, move event: gui.CodeEvent, mut cmds: ui.Cmds<gui.Msg>) needs { ui.WindowHost } {
+    if !s.has_tab() { return }
+    let rows = gui.area_rows(s, area)
+    let cell = s.cell
+    let i = s.active
+    let before = gui.area_rev(s.tabs[i], area)
+    if event is .Edit { edit, .. } {
+        if edit is .Copy | .Cut {
+            let text = gui.area_code(s.tabs[i], area).selected()
+            if text.is_empty() { return }
+            gui.copy(mut s, move text, mut cmds)
+            if edit is .Copy { return }
+        }
+    }
+    let clip = if event is .Edit { edit: .Paste, .. } { gui.pasted(s) } else { "" }
+    match area {
+        .Body => apply_event(mut s.tabs[i].body, event, rows, cell, clip)
+        .Query => apply_event(mut s.tabs[i].query, event, rows, cell, clip)
+        .Variables => apply_event(mut s.tabs[i].variables, event, rows, cell, clip)
+        .Response => apply_event(mut s.tabs[i].response, event, rows, cell, clip)
+    }
+    if gui.area_rev(s.tabs[i], area) != before {
+        gui.sync_text(mut s, area)
+        gui.touch(mut s, mut cmds)
+    }
+}
+
+priv fn area_rev(t: gui.Tab, area: gui.Area) -> u64 {
+    match area { .Body => t.body.rev, .Query => t.query.rev, .Variables => t.variables.rev, .Response => 0 }
+}
+
+priv fn area_code(t: gui.Tab, area: gui.Area) -> view gui.Code from { t } {
+    match area { .Body => t.body, .Query => t.query, .Variables => t.variables, .Response => t.response }
+}
+
+/// Copies a text area's text into the request it belongs to.
+pub fn sync_text(mut s: gui.State, area: gui.Area) {
+    let i = s.active
+    match area {
+        .Body => s.tabs[i].request.body.text = s.tabs[i].body.text.clone()
+        .Query => s.tabs[i].request.graphql.query = s.tabs[i].query.text.clone()
+        .Variables => s.tabs[i].request.graphql.variables = s.tabs[i].variables.text.clone()
+        .Response => {}
+    }
+}
+
+priv fn apply_event(mut c: gui.Code, event: gui.CodeEvent, rows: u64, cell: f32, clip: str) {
+    match event {
+        .Down { x, y, clicks, extend } => {
+            c.focused = true
+            c.composing = ""
+            let at = c.hit(x, y, cell)
+            if clicks == 2 { c.select_word(at) } else if clicks >= 3 { c.select_line(at) } else {
+                c.place(at, extend)
+                c.selecting = true
+            }
+        }
+        .Drag { x, y } => {
+            c.place(c.hit(x, y, cell), true)
+            c.reveal(rows)
+        }
+        .Up => c.selecting = false
+        .Wheel(dy) => { c.top += dy / ROW_H; c.clamp(rows) }
+        .Edit { edit, extend } => {
+            if edit is .Cut { c.insert("") } else if edit is .Paste { c.insert(clip) } else { c.apply(edit, extend, rows) }
+            c.reveal(rows)
+        }
+        .Text(text) => { c.composing = ""; c.insert(text); c.reveal(rows) }
+        .Composing(text) => c.composing = text.clone()
+        .Focus => c.focused = true
+        .Blur => { c.focused = false; c.selecting = false; c.composing = "" }
+    }
+}

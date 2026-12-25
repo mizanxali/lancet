@@ -1,0 +1,70 @@
+/// The background threads.
+namespace gui
+
+/// Takes jobs until there are no more to come.
+pub fn work(tasks: std.sync.Channel<Task>, news: std.sync.Channel<gui.News>, ring: std.os.Fd)
+    needs { sql.Db, net.Engine, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    loop {
+        let task = tasks.recv() ?? return
+        let Task { ticket, job, secrets, cancel, commands } = move task
+        let report = provide { app.HeldSecrets(secrets) } {
+            try { perform(ticket, job, cancel, commands, news, ring)? } catch {
+                sql.Error.Busy => gui.Report.Failed("The database is busy. Try again in a moment.")
+                _e => gui.Report.Failed("The database couldn't be read or written.")
+            }
+        }
+        tell(news, ring, ticket, move report)
+        cancel.close()
+        commands.release()
+    }
+}
+
+priv fn tell(news: std.sync.Channel<gui.News>, ring: std.os.Fd, ticket: u64, move report: gui.Report) needs { std.sys.Net } {
+    let _ = news.send(gui.News { ticket, report: move report })
+    // A full socket is fine: the window has a wake-up waiting already.
+    std.sys.Net.send(ring, [1]) ?? ()
+}
+
+priv fn perform(ticket: u64, job: gui.Job, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, news: std.sync.Channel<gui.News>, ring: std.os.Fd) -> gui.Report
+    needs { sql.Db, net.Engine, std.tasks.Tasks, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match job {
+        .Send { ctx, request, cols } => {
+            let outcome = app.send(ctx, request, cancel)?
+            let lang = gui.lang_for(outcome.header("Content-Type"))
+            // Laying out a big body takes a moment, so it happens here and not in the window.
+            let response = gui.Code.new(gui.display_text(outcome.body, lang), lang, true, cols)
+            .Done { outcome: move outcome, response: move response }
+        }
+        .Schema { ctx, request } => {
+            let r = request.clone()
+            r.graphql = core.GraphQl { query: core.INTROSPECTION }
+            r.options.keep_history = false
+            let outcome = app.send(ctx, r, cancel)?
+            if !outcome.problems.is_empty() { return .Failed(outcome.problems[0].clone()) }
+            if outcome.detail.failure is .Some(f) { return .Failed(f.message.clone()) }
+            try { .Schema(core.parse_schema(outcome.body)?) } catch { core.PathError { message } => .Failed("Can't read the schema: $message") }
+        }
+        .Stream { ctx, request } => {
+            let ready = app.prepare(ctx, request, cancel)?
+            if !ready.problems.is_empty() { return .Failed(std.text.join(ready.problems, "\n")) }
+            let options = net.SendOptions { cookies: app.cookie_lines(ctx.place.workspace)? }
+            let events: std.sync.Channel<net.StreamEvent> = std.sync.Channel.unbounded()
+            scope {
+                let out = events.sink()
+                let engine = fork {
+                    if ready.outgoing.protocol is .WebSocket { net.Engine.converse(ready.outgoing, options, cancel, commands, out) }
+                    else { net.Engine.listen(ready.outgoing, ready.body, options, cancel, out) }
+                    out.close()
+                }
+                loop {
+                    let e = events.recv() ?? break
+                    tell(news, ring, ticket, .Event(move e))
+                }
+                engine.join_ok()
+                out.release()
+            }
+            events.release()
+            .Over
+        }
+    }
+}

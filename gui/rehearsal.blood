@@ -1,0 +1,91 @@
+/// Runs the real app off screen against `tools/testserver.py` and saves pictures of it.
+///
+///     blood run gui.rehearsal.main -- <empty folder> [server]
+namespace gui.rehearsal
+
+enum Step {
+    Do { msg: gui.Msg }
+    /// Waits until the active tab's send is over.
+    Settle
+    Wait { ms: u64 }
+    Shot { name: str }
+}
+
+priv fn code(area: gui.Area, text: str) -> Step { .Do(.Code { area, event: .Text(text.clone()) }) }
+
+priv fn script(server: str) -> Vec<Step> {
+    [
+        .Shot("01-first-start")
+        .Do(.SetSlot { slot: .Url, text: "curl -X POST '$server/login' -H 'Content-Type: application/json' -d '{\"user\":\"ada\"}'" })
+        .Do(.SetSlot { slot: .Name, text: "Login" })
+        .Do(.SetSection(.Body)), .Do(.Format), .Do(.Send), .Settle, .Shot("02-login")
+        .Do(.NewRequest(.None)), .Do(.SetSlot { slot: .Url, text: "$server/me" }), .Do(.SetSlot { slot: .Name, text: "Who am I" })
+        .Do(.SetSection(.Auth)), .Do(.SetAuthKind(2)), .Do(.SetSlot { slot: .Token, text: r#"{{response("Login", "$.token", "if_missing")}}"# })
+        .Do(.Send), .Settle, .Shot("03-chained")
+        .Do(.NewFolder(.None)), .Shot("04-folder"), .Do(.Dismiss)
+        .Do(.NewRequest(.Some(1))), .Do(.SetSlot { slot: .Url, text: "$server/big" }), .Do(.Send), .Settle, .Shot("05-big")
+        .Do(.OpenSearch), .Do(.Search("\"id\": 49999")), .Shot("06-search"), .Do(.CloseSearch)
+        .Do(.SetShown(.Timing)), .Shot("07-timing"), .Do(.SetShown(.Headers)), .Shot("08-headers"), .Do(.SetShown(.Past)), .Shot("09-history")
+        .Do(.NewRequest(.None)), .Do(.PickProtocol(1)), .Do(.SetSlot { slot: .Url, text: "$server/graphql" }), .Do(.Show(.Schema)), .Settle, .Shot("10-schema")
+        .Do(.UseField { operation: "query", field: core.GqlField { name: "user", description: "", type_text: "User", args: [core.GqlArg { name: "id", type_text: "ID!" }], deprecated: false } })
+        .Do(.Send), .Settle, .Shot("11-graphql")
+        .Do(.NewRequest(.None)), .Do(.PickProtocol(2)), .Do(.SetSlot { slot: .Url, text: "$server/sse" }), .Do(.Send), .Wait(1_200), .Do(.PickEvent(1)), .Shot("12-events"), .Do(.Stop), .Settle
+        .Do(.NewRequest(.None)), .Do(.PickProtocol(3)), .Do(.SetSlot { slot: .Url, text: "$server/ws" }), .Do(.Send), .Wait(500)
+        .Do(.SetDraft("hello")), .Do(.SendDraft), .Wait(300), .Do(.SetDraft("bye")), .Do(.SendDraft), .Settle, .Shot("13-websocket")
+        .Do(.Show(.Environments)), .Do(.NewEnvironment), .Do(.RenameEnvironment { id: 1, name: "Local" }), .Do(.NewVariable), .Do(.Variable { id: 1, edit: .Name("base_url") }), .Do(.Variable { id: 1, edit: .Value(server.clone()) }), .Shot("14-environments"), .Do(.Dismiss)
+        .Do(.Show(.Palette)), .Do(.PaletteText("log")), .Shot("15-palette"), .Do(.PaletteRun(.None))
+        .Do(.OpenMenu(.More)), .Shot("16-menu"), .Do(.CloseMenu)
+        .Do(.Show(.Preview { text: "", problems: [] })), .Shot("17-preview"), .Do(.Dismiss)
+        .Do(.Show(.Settings)), .Shot("18-settings"), .Do(.Dismiss), .Do(.Show(.Cookies)), .Shot("19-cookies"), .Do(.Dismiss)
+        .Do(.SetTheme(true)), .Do(.SetSection(.Body)), .Shot("20-light")
+        .Do(.Resized(ui.WindowInfo { w: 760.0, h: 700.0 })), .Shot("21-narrow")
+        .Do(.NewRequest(.None)), .Do(.SetSlot { slot: .Url, text: "http://127.0.0.1:1/{{nope}}" }), .Do(.Send), .Settle, .Shot("22-problem")
+        .Do(.SetSlot { slot: .Url, text: "http://127.0.0.1:1/" }), .Do(.Send), .Settle, .Shot("23-refused")
+    ]
+}
+
+struct Progress { at: u64 = 0, hold: u64 = 3, until: u64 = 0 }
+
+/// Goes through the script one step at a time.
+layer Rehearsed(steps: Vec<Step>, folder: str): gui.Prompter needs { std.sys.Clock } {
+    let progress: std.sync.Shared<std.sync.Mutex<Progress>> = std.sync.Shared.new_mutex<Progress>(Progress {})
+
+    fn cue(busy: bool) -> gui.Cue {
+        std.sync.Shared.with_mutex(progress, { mut p =>
+            // A few turns between steps let the picture catch up.
+            if p.hold > 0 { p.hold -= 1; return .Nothing }
+            if std.sys.Clock.now() < p.until { return .Nothing }
+            if p.at >= steps.len() { return .Quit }
+            if steps[p.at] is .Settle && busy { return .Nothing }
+            p.at += 1
+            p.hold = 2
+            match steps[p.at - 1] {
+                .Do(msg) => .Say(msg.clone())
+                .Wait(ms) => { p.until = std.sys.Clock.now() + ms * 1_000_000; .Nothing }
+                .Shot(name) => .Shot("$folder/$name.png")
+                .Settle => .Nothing
+            }
+        })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.is_empty() { std.sys.Stdio.eprintln("usage: rehearsal <empty folder> [server]"); return 2 }
+            let folder = args[0].clone()
+            let path = "$folder/rehearsal.db"
+            provide {
+                std.tasks.PoolTasks, http.DnsLookup, net.Engine.Live, sql.sqlite.Open(path, app.open_options())
+                ui.desktop.CredentialHost.Memory, ui.desktop.Host.Memory, ui.WindowHost
+                Rehearsed(script(if args.len() > 1 { args[1] } else { "http://127.0.0.1:8787" }), folder)
+            } {
+                let s = gui.State { database: path.clone(), workspace: store.prepare()? }
+                gui.load(mut s)?
+                gui.restore(mut s)?
+                gui.run(move s, true)?
+            }
+        } catch { _e => { std.sys.Stdio.eprintln("the rehearsal broke off"); 1 } }
+    }
+}

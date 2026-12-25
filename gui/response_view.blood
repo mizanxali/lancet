@@ -1,0 +1,231 @@
+/// The right pane: what came back.
+namespace gui
+
+pub fn response_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geometry, k: gui.Look) {
+    if t.request.protocol is .Sse | .WebSocket { return stream_pane(mut v, s, t, k) }
+    summary(mut v, t, k)
+    if t.shown is .Past { return past_list(mut v, t, k) }
+    if !t.problems.is_empty() { return problems(mut v, t.problems, k) }
+    let .Some(out) = t.outcome else {
+        return gui.centered(mut v, if t.ticket is .Some(_) { "Waiting for the server…" } else { "Press ⌘↩ to send." }, k)
+    }
+    if out.detail.failure is .Some(f) && out.body.is_empty() && t.shown is .Body { return problems(mut v, [f.message.clone()], k) }
+    match t.shown {
+        .Body => body_view(mut v, s, t, out, k)
+        .Headers => pages(mut v, "headers", { mut v => header_list(mut v, out, k) })
+        .Sent => pages(mut v, "sent", { mut v => sent_view(mut v, out, k) })
+        .Timing => pages(mut v, "timing", { mut v => timing_view(mut v, out, g.response_w, k) })
+        .Past => {}
+    }
+}
+
+/// Status, time and size, then the ways to look at the response.
+priv fn summary(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
+    v.row("summary", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 10.0, pad: ui.Insets { left: gui.PAD, right: 6.0 } }) { mut v =>
+        if t.outcome is .Some(out) && t.problems.is_empty() {
+            let status = out.past.status
+            let reason = if out.detail.hops.is_empty() { "" } else { out.detail.hops[out.detail.hops.len() - 1].reason.clone() }
+            if status > 0 { gui.words(mut v, "status", "$status $reason", 13.0, ui.FACE_SEMIBOLD, gui.status_color(status, k.p)) }
+            else { gui.words(mut v, "status", "Failed", 13.0, ui.FACE_SEMIBOLD, k.p.bad) }
+            gui.words(mut v, "time", app.show_time(out.past.elapsed.to_u64()), 12.5, ui.FACE_REGULAR, k.p.muted)
+            gui.words(mut v, "size", app.show_size(out.past.size.to_u64()), 12.5, ui.FACE_REGULAR, k.p.muted)
+        }
+        v.space()
+        if t.ticket is .Some(_) { ui.kit.spinner(mut v, "busy", 14.0, k.p.accent) }
+        if t.outcome is .Some(_) {
+            gui.icon_button(mut v, "search", "Search the response", "magnifyingglass", k, .OpenSearch)
+            gui.icon_button(mut v, "copy", "Copy the body", "doc.on.doc", k, .CopyBody)
+            gui.icon_button(mut v, "save", "Save the body to a file", "square.and.arrow.down", k, .SaveBody)
+        }
+    }
+    v.row("views", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        view_tab(mut v, t, "Body", .Body, k)
+        view_tab(mut v, t, "Headers", .Headers, k)
+        view_tab(mut v, t, "Sent", .Sent, k)
+        view_tab(mut v, t, "Timing", .Timing, k)
+        view_tab(mut v, t, if t.past.is_empty() { "History" } else { "History ${t.past.len()}" }, .Past, k)
+    }
+}
+
+priv fn view_tab(mut v: ui.View<gui.Msg>, t: gui.Tab, label: str, shown: gui.Shown, k: gui.Look) {
+    gui.quiet_button(mut v, "v-${std.text.show(shown)}", label, t.shown == shown, k, .SetShown(shown))
+}
+
+priv fn pages(mut v: ui.View<gui.Msg>, key: str, body: (mut ui.View<gui.Msg>) -> ()) {
+    v.scroll(key, ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets { left: gui.PAD, top: 4.0, right: gui.PAD, bottom: gui.PAD } }) { mut v => body(mut v) }
+}
+
+priv fn problems(mut v: ui.View<gui.Msg>, list: Vec<str>, k: gui.Look) {
+    v.col("problems", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(gui.PAD) }) { mut v =>
+        for i in 0..list.len() {
+            let st = v.style(ui.Style { color: .Some(k.p.bad), font: ui.Font { line_height: 19.0, ..ui.Font.sized(13.0, ui.FACE_REGULAR) } })
+            v.text("p$i", list[i], st)
+        }
+    }
+}
+
+priv fn body_view(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, out: app.Outcome, k: gui.Look) {
+    if t.searching {
+        v.row("search", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            gui.entry(mut v, "needle", "Find in the response", t.response.needle, .Fill, k, ui.FACE_REGULAR, { move x => .Search(move x) })
+            v.on_key(.Enter, ui.Mods {}, .Match(false))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Match(true))
+            let n = t.response.found.len()
+            gui.words(mut v, "count", if n == 0 { "None" } else { "${t.response.found_at + 1} of $n" }, 12.0, ui.FACE_REGULAR, k.p.muted)
+            gui.icon_button(mut v, "up", "Previous match", "chevron.up", k, .Match(true))
+            gui.icon_button(mut v, "down", "Next match", "chevron.down", k, .Match(false))
+            gui.icon_button(mut v, "close", "Close search", "xmark", k, .CloseSearch)
+        }
+    }
+    if out.body.is_empty() { return gui.centered(mut v, "The response has no body.", k) }
+    let (w, h) = gui.area_size(s, .Response)
+    let note = if out.detail.failure is .Some(f) { f.message.clone() } else if out.detail.truncated { "Only the first ${app.show_size(out.body.len())} are shown." } else { out.detail.note.clone() }
+    let used: f32 = if note.is_empty() { 0.0 } else { 26.0 }
+    if !note.is_empty() {
+        v.row("note", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(gui.PAD, 0.0) }) { mut v =>
+            gui.short_words(mut v, "text", note, .Fill, 12.0, ui.FACE_REGULAR, k.p.warn)
+        }
+    }
+    gui.code_area(mut v, "response", "Response body", t.response, .Response, w, h - used, s.cell, k.p)
+}
+
+/// A name and a value on one line, the value wrapping under itself.
+priv fn fact(mut v: ui.View<gui.Msg>, key: str, name: str, value: str, k: gui.Look) {
+    v.row(key, ui.Box { gap: 10.0 }) { mut v =>
+        let a = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(k.p.key) })
+        v.text_box("name", name, .Fixed(168.0), .Hug, a)
+        let b = v.style(ui.Style { font: ui.Font { line_height: 17.0, ..ui.Font.sized(12.0, ui.FACE_MONO) }, color: .Some(k.p.text) })
+        v.text_box("value", value, .Fill, .Hug, b)
+    }
+}
+
+priv fn heading(mut v: ui.View<gui.Msg>, key: str, text: str, k: gui.Look) {
+    gui.words(mut v, key, text, 12.5, ui.FACE_SEMIBOLD, k.p.muted)
+    v.describe_heading()
+}
+
+priv fn header_list(mut v: ui.View<gui.Msg>, out: app.Outcome, k: gui.Look) {
+    let n = out.detail.hops.len()
+    if n == 0 { return gui.words(mut v, "none", "No headers arrived.", 13.0, ui.FACE_REGULAR, k.p.muted) }
+    for i in 0..n {
+        let h = out.detail.hops[n - 1 - i]
+        if n > 1 { heading(mut v, "h$i", "${h.status} ${h.url}", k) }
+        for j in 0..h.headers.len() { fact(mut v, "h$i-$j", h.headers[j].name, h.headers[j].value, k) }
+    }
+}
+
+priv fn sent_view(mut v: ui.View<gui.Msg>, out: app.Outcome, k: gui.Look) {
+    for i in 0..out.detail.hops.len() {
+        let h = out.detail.hops[i]
+        heading(mut v, "h$i", "${h.method} ${h.url}", k)
+        for j in 0..h.sent.len() { fact(mut v, "h$i-$j", h.sent[j].name, h.sent[j].value, k) }
+    }
+    if !out.detail.sent_body.is_empty() {
+        heading(mut v, "body_title", "Body", k)
+        let st = v.style(ui.Style { font: ui.Font { line_height: 17.0, ..ui.Font.sized(12.0, ui.FACE_MONO) }, color: .Some(k.p.text) })
+        v.text("body", net.shorten(out.detail.sent_body, 8_000), st)
+    }
+}
+
+priv fn timing_view(mut v: ui.View<gui.Msg>, out: app.Outcome, w: f32, k: gui.Look) {
+    let total = std.num.max(out.past.elapsed.to_u64(), 1u64)
+    let room = std.num.max(w - 230.0, 40.0f32)
+    let done: u64 = 0
+    for i in 0..out.detail.hops.len() {
+        let h = out.detail.hops[i]
+        heading(mut v, "h$i", "${h.method} ${h.url}", k)
+        if !h.address.is_empty() { gui.words(mut v, "a$i", h.address, 12.0, ui.FACE_REGULAR, k.p.faint) }
+        let t = h.timings
+        let phases: Vec<(str, u64, ui.Color)> = [
+            ("Look up address", t.dns, k.p.info), ("Connect", t.connect, k.p.warn), ("Secure", t.tls, k.p.key), ("Wait for reply", t.wait, k.p.good), ("Download", t.download, k.p.accent),
+        ]
+        for j in 0..phases.len() {
+            let ns = phases[j].1
+            if ns == 0 { continue }
+            v.row("p$i-$j", ui.Box { align: .Center, h: .Fixed(22.0) }) { mut v =>
+                gui.short_words(mut v, "name", phases[j].0, .Fixed(116.0), 12.5, ui.FACE_REGULAR, k.p.text)
+                gui.short_words(mut v, "time", app.show_time(ns), .Fixed(72.0), 12.5, ui.FACE_REGULAR, k.p.muted)
+                v.spacer("lead", .Fixed(room * done.to_f32() / total.to_f32()), .Fixed(8.0))
+                let st = v.style(ui.Style { bg: .Some(phases[j].2), radius: 2.0 })
+                v.rect("bar", ui.Box { w: .Fixed(std.num.max(room * ns.to_f32() / total.to_f32(), 2.0f32)), h: .Fixed(8.0), style: st })
+            }
+            done += ns
+        }
+    }
+}
+
+/// `14:03:22`, in UTC offset by the machine's zone when it is known.
+pub fn clock_text(ns: i64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if t.len() < 19 { t } else { core.cut(t, 11, 19) }
+}
+
+priv fn past_list(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
+    if t.past.is_empty() { return gui.centered(mut v, "Responses to this request will be listed here.", k) }
+    v.scroll("past", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        for p in t.past {
+            let on = t.outcome is .Some(o) && o.past.id == p.id
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
+            v.row("p${p.id}", ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.ShowPast(p.id))
+                gui.short_words(mut v, "status", if p.status > 0 { "${p.status}" } else { "Fail" }, .Fixed(34.0), 12.5, ui.FACE_SEMIBOLD, gui.status_color(p.status, k.p))
+                let day = std.time.format_rfc3339(std.time.Timestamp { ns: p.at })
+                gui.short_words(mut v, "when", "${core.cut(day, 0, 10)} ${clock_text(p.at)} UTC", .Fixed(158.0), 12.0, ui.FACE_REGULAR, k.p.muted)
+                gui.short_words(mut v, "url", if p.failure.is_empty() { p.url } else { p.failure }, .Fill, 12.0, ui.FACE_REGULAR, k.p.text)
+                gui.short_words(mut v, "time", app.show_time(p.elapsed.to_u64()), .Fixed(58.0), 12.0, ui.FACE_REGULAR, k.p.muted)
+            }
+        }
+    }
+}
+
+// Event streams and WebSockets
+
+priv fn stream_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: gui.Look) {
+    v.row("summary", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(gui.PAD, 0.0) }) { mut v =>
+        let state = if t.live { ("Connected", k.p.good) } else if t.ticket is .Some(_) { ("Connecting…", k.p.warn) } else { ("Not connected", k.p.muted) }
+        gui.words(mut v, "state", state.0, 13.0, ui.FACE_SEMIBOLD, state.1)
+        v.space()
+        if !t.log.is_empty() { gui.words(mut v, "count", "${t.log.len()} lines", 12.5, ui.FACE_REGULAR, k.p.muted) }
+    }
+    if !t.problems.is_empty() { return problems(mut v, t.problems, k) }
+    if t.log.is_empty() { gui.centered(mut v, "Press ⌘↩ to connect.", k) } else {
+        v.scroll("log", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            // Newest first, so a busy stream stays readable without chasing the scroll position.
+            let shown = std.num.min(t.log.len(), 300u64)
+            for n in 0..shown { log_line(mut v, t, t.log.len() - 1 - n, k) }
+        }
+    }
+    if t.picked is .Some(_) {
+        gui.line_h(mut v, "over_detail", k)
+        let g = gui.geometry(s)
+        gui.code_area(mut v, "response", "Message", t.response, .Response, g.response_w, std.num.max(g.response_h * 0.4, 80.0f32), s.cell, k.p)
+    }
+    if t.request.protocol is .WebSocket {
+        v.row("say", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(gui.PAD, 0.0) }) { mut v =>
+            gui.entry(mut v, "draft", if t.live { "Message" } else { "Connect first to send a message" }, t.draft, .Fill, k, ui.FACE_MONO, { move x => .SetDraft(move x) })
+            v.on_key(.Enter, ui.Mods {}, .SendDraft)
+            gui.main_button(mut v, "send_draft", "Send", .Secondary, k, .SendDraft)
+        }
+    }
+}
+
+priv fn log_line(mut v: ui.View<gui.Msg>, t: gui.Tab, i: u64, k: gui.Look) {
+    let l = t.log[i]
+    let on = t.picked == .Some(i)
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
+    v.row_ix(i, ui.Box { h: .Fixed(25.0), align: .Center, gap: 8.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(.PickEvent(i))
+        gui.short_words(mut v, "at", gui.clock_text(l.at), .Fixed(56.0), 11.5, ui.FACE_REGULAR, k.p.faint)
+        let (mark, color) = match l.kind {
+            "in" => ("↓", k.p.good)
+            "out" => ("↑", k.p.info)
+            "open" => ("Open", k.p.muted)
+            "close" => ("Closed", k.p.muted)
+            "error" => ("Error", k.p.bad)
+            "retry" => ("Retry", k.p.warn)
+            other => (other.clone(), k.p.key)
+        }
+        gui.short_words(mut v, "kind", mark, .Fixed(52.0), 11.5, ui.FACE_SEMIBOLD, color)
+        gui.short_words(mut v, "text", net.shorten(l.text.replace("\n", " "), 240), .Fill, 12.0, ui.FACE_MONO, k.p.text)
+    }
+}

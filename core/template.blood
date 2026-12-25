@@ -53,7 +53,7 @@ pub fn parse_template(text: str) -> Vec<core.Piece> fails { core.TemplateError }
 }
 
 /// The index of the `}}` that closes a template, skipping quoted text.
-priv fn end_of_template(text: str, from: u64) -> Option<u64> {
+pub fn end_of_template(text: str, from: u64) -> Option<u64> {
     let quoted = false
     let i = from
     while i < text.len() {

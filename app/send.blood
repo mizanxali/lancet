@@ -54,13 +54,15 @@ pub struct Context {
     pub request_id: Option<i64> = .None
     /// Whether `response(...)` templates may send the requests they name.
     pub may_send: bool = true
+    /// What `~` stands for in file paths.
+    pub home: str = ""
     /// Names of the requests waiting for this one, to catch circles.
     pub trail: Vec<str> = []
 }
 
 /// Fills in `r`. Sends the requests its templates depend on first, if the context allows it.
 pub fn prepare(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource) -> app.Ready
-    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let chain = app.folder_chain(store.folders(ctx.place.workspace)?, ctx.place.folder)
     let full = app.with_shared(r, chain)
     let vars = app.variables(r, chain, ctx.place)?
@@ -91,7 +93,7 @@ pub fn prepare(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource
 
     let files: Map<str, Vec<u8>> = Map.new()
     for path in outgoing.payload.files() {
-        try { files.insert(path.clone(), std.sys.Fs.read(expand_home(path))?) } catch {
+        try { files.insert(path.clone(), std.sys.Fs.read(expand_home(path, ctx.home))?) } catch {
             std.sys.IoError { .. } => core.push_unique(mut problems, "Can't read the file $path")
         }
     }
@@ -123,9 +125,8 @@ priv fn random_hex() -> str needs { std.sys.Random } {
 }
 
 /// `~/x` as a full path.
-pub fn expand_home(path: str) -> str needs { std.sys.Env } {
-    if !path.starts_with("~/") { return path.clone() }
-    let home = std.sys.Env.var("HOME") ?? return path.clone()
+pub fn expand_home(path: str, home: str) -> str {
+    if !path.starts_with("~/") || home.is_empty() { return path.clone() }
     "$home/${path[2..]}"
 }
 
@@ -134,7 +135,7 @@ struct Unavailable { why: str }
 
 /// The value a `response(...)` template stands for.
 priv fn response_value(ctx: app.Context, source: core.Ref, mut refreshed: Vec<str>, cancel: std.tasks.CancelSource) -> str
-    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error, app.Unavailable } {
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, app.Unavailable } {
     let name = source.request.clone()
     let entries = store.requests(ctx.place.workspace)?
     let i = entries.find_index({ e => e.request.title() == name }) ?? fail Unavailable { why: "No request is called \"$name\"" }
@@ -153,7 +154,7 @@ priv fn response_value(ctx: app.Context, source: core.Ref, mut refreshed: Vec<st
         let trail = ctx.trail.clone()
         trail.push(name.clone())
         let place = app.Place { folder: entry.folder_id, ..ctx.place }
-        let out = app.send(app.Context { place, request_id: .Some(entry.id), trail: move trail }, entry.request, cancel)?
+        let out = app.send(app.Context { place, request_id: .Some(entry.id), trail: move trail, home: ctx.home.clone() }, entry.request, cancel)?
         refreshed.push(name.clone())
         if !out.problems.is_empty() { fail Unavailable { why: "\"$name\" couldn't be sent: ${out.problems[0]}" } }
         if out.detail.failure is .Some(f) { fail Unavailable { why: "\"$name\" failed: ${f.message}" } }
@@ -185,7 +186,7 @@ priv fn read_value(out: app.Outcome, source: core.Ref, name: str) -> str fails {
 
 /// Fills in `r`, sends it, keeps its cookies and saves it to history.
 pub fn send(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource) -> app.Outcome
-    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let ready = app.prepare(ctx, r, cancel)?
     let past = store.Past {
         id: 0, request_id: ctx.request_id, at: std.sys.Clock.wall().ns, protocol: r.protocol.label()

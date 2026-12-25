@@ -1,0 +1,190 @@
+/// The left pane: everything about the request.
+namespace gui
+
+pub fn request_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geometry, k: gui.Look) {
+    section_bar(mut v, t, k)
+    match t.section {
+        .Params => scrolled(mut v, "params", { mut v =>
+            pair_table(mut v, "params", .Params, t.request.params, "Parameter", "Value", k)
+        })
+        .Headers => scrolled(mut v, "headers", { mut v =>
+            pair_table(mut v, "headers", .Headers, t.request.headers, "Header", "Value", k)
+        })
+        .Vars => scrolled(mut v, "vars", { mut v =>
+            pair_table(mut v, "vars", .Vars, t.request.vars, "Variable", "Value", k)
+            gui.words(mut v, "hint", "Only this request sees these. They win over its folder, environment and workspace.", 12.0, ui.FACE_REGULAR, k.p.faint)
+        })
+        .Auth => scrolled(mut v, "auth", { mut v => auth_editor(mut v, t.request.auth, k) })
+        .Options => scrolled(mut v, "options", { mut v => options_editor(mut v, t, k) })
+        .Body => if t.request.protocol is .GraphQl { graphql_editor(mut v, s, t, k) } else { body_editor(mut v, s, t, k) }
+    }
+}
+
+priv fn section_bar(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
+    let r = t.request
+    v.row("sections", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        section(mut v, t, "Params", count(r.params), .Params, k)
+        if !(r.protocol is .WebSocket) { section(mut v, t, if r.protocol is .GraphQl { "Query" } else { "Body" }, 0, .Body, k) }
+        section(mut v, t, "Headers", count(r.headers), .Headers, k)
+        section(mut v, t, "Auth", if r.auth.kind is .None { 0 } else { 1 }, .Auth, k)
+        section(mut v, t, "Vars", count(r.vars), .Vars, k)
+        section(mut v, t, "Options", 0, .Options, k)
+    }
+}
+
+priv fn count(pairs: Vec<core.Pair>) -> u64 {
+    let n: u64 = 0
+    for p in pairs { if p.enabled && !p.name.is_empty() { n += 1 } }
+    n
+}
+
+priv fn section(mut v: ui.View<gui.Msg>, t: gui.Tab, name: str, n: u64, section: gui.Section, k: gui.Look) {
+    let label = if section is .Auth && n > 0 { "Auth ·" } else if n > 0 { "$name $n" } else { name.clone() }
+    gui.quiet_button(mut v, name, label, t.section == section, k, .SetSection(section))
+}
+
+priv fn scrolled(mut v: ui.View<gui.Msg>, key: str, body: (mut ui.View<gui.Msg>) -> ()) {
+    v.scroll(key, ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets { left: gui.PAD, top: 4.0, right: gui.PAD, bottom: gui.PAD } }) { mut v => body(mut v) }
+}
+
+/// Rows of name and value. The blank last row adds a new one when typed in.
+pub fn pair_table(mut v: ui.View<gui.Msg>, key: str, table: gui.Table, pairs: Vec<core.Pair>, name: str, value: str, k: gui.Look) {
+    v.col("$key-rows", ui.Box { gap: 5.0 }) { mut v =>
+        for i in 0..pairs.len() + 1 {
+            let blank = i == pairs.len()
+            v.row_ix(i, ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                if blank { v.spacer("check", .Fixed(20.0), .Fixed(20.0)) } else { check(mut v, "check", if pairs[i].enabled { "Turn off ${pairs[i].name}" } else { "Turn on ${pairs[i].name}" }, pairs[i].enabled, k, .Pair { table, at: i, edit: .Toggle }) }
+                gui.entry(mut v, "name", name, if blank { "" } else { pairs[i].name }, .Fill, k, ui.FACE_MONO, { move x => .Pair { table, at: i, edit: .Name(move x) } })
+                gui.entry(mut v, "value", value, if blank { "" } else { pairs[i].value }, .Fill, k, ui.FACE_MONO, { move x => .Pair { table, at: i, edit: .Value(move x) } })
+                if blank { v.spacer("remove", .Fixed(26.0), .Fixed(20.0)) } else { gui.icon_button(mut v, "remove", "Remove ${pairs[i].name}", "xmark", k, .Pair { table, at: i, edit: .Remove }) }
+            }
+        }
+    }
+}
+
+/// A small square checkbox. `label` is for VoiceOver.
+pub fn check(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: gui.Look, move msg: gui.Msg) {
+    let st = v.style(ui.Style {
+        radius: 5.0, border_w: 1.0, border: .Some(if on { k.p.accent } else { k.p.faint }), bg: .Some(if on { k.p.accent } else { k.p.field })
+        color: .Some(k.p.on_accent), hover_border: .Some(k.p.accent), font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+    })
+    v.button_box(key, if on { "✓" } else { "" }, .Fixed(18.0), .Fixed(18.0), st, move msg)
+    v.describe(if on { ui.CHECKED } else { 0 }, label)
+}
+
+/// A labelled field, one per line.
+pub fn labelled(mut v: ui.View<gui.Msg>, key: str, label: str, value: str, hint: str, k: gui.Look, send: (move str) -> gui.Msg) {
+    v.row("$key-line", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        gui.short_words(mut v, "label", label, .Fixed(96.0), 12.5, ui.FACE_REGULAR, k.p.muted)
+        gui.entry(mut v, key, hint, value, .Fill, k, ui.FACE_MONO, send)
+    }
+}
+
+pub fn auth_editor(mut v: ui.View<gui.Msg>, a: core.Auth, k: gui.Look) {
+    v.row("kinds", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+        for i in 0..core.AUTH_KINDS.len() { gui.quiet_button(mut v, "k$i", core.AUTH_KINDS[i].label(), a.kind == core.AUTH_KINDS[i], k, .SetAuthKind(i)) }
+    }
+    match a.kind {
+        .None => gui.words(mut v, "hint", "Nothing is added. If the folder has its own auth, that is used.", 12.5, ui.FACE_REGULAR, k.p.faint)
+        .Basic => {
+            labelled(mut v, "user", "User name", a.user, "ada or {{user}}", k, { move x => .SetSlot { slot: .User, text: move x } })
+            labelled(mut v, "password", "Password", a.password, "{{password}}", k, { move x => .SetSlot { slot: .Password, text: move x } })
+            advice(mut v, a.password, k)
+        }
+        .Bearer => {
+            labelled(mut v, "token", "Token", a.token, "{{token}} or {{response(\"Login\", \"$$.token\", \"if_missing\")}}", k, { move x => .SetSlot { slot: .Token, text: move x } })
+            advice(mut v, a.token, k)
+        }
+        .ApiKey => {
+            labelled(mut v, "key_name", "Name", a.key_name, "X-API-Key", k, { move x => .SetSlot { slot: .KeyName, text: move x } })
+            labelled(mut v, "key_value", "Value", a.key_value, "{{api_key}}", k, { move x => .SetSlot { slot: .KeyValue, text: move x } })
+            flag(mut v, "in_query", "Send it in the URL instead of a header", a.key_in_query, .KeyInQuery, k)
+            advice(mut v, a.key_value, k)
+        }
+    }
+}
+
+/// Secrets typed here are saved as plain text, so point to the safer way.
+priv fn advice(mut v: ui.View<gui.Msg>, value: str, k: gui.Look) {
+    if value.is_empty() || value.contains("{{") { return }
+    gui.words(mut v, "advice", "This is saved as plain text. A secret variable keeps it in the Keychain: ⌘E to add one.", 12.0, ui.FACE_REGULAR, k.p.warn)
+}
+
+priv fn flag(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, which: gui.Flag, k: gui.Look) {
+    v.row("$key-row", ui.Box { align: .Center, gap: 8.0, h: .Fixed(26.0) }) { mut v =>
+        check(mut v, key, label, on, k, .Flip(which))
+        gui.words(mut v, "label", label, 13.0, ui.FACE_REGULAR, k.p.text)
+    }
+}
+
+priv fn options_editor(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
+    let o = t.request.options
+    labelled(mut v, "name", "Name", t.request.name, t.request.title(), k, { move x => .SetSlot { slot: .Name, text: move x } })
+    labelled(mut v, "timeout", "Timeout (ms)", if o.timeout_ms == 0 { "" } else { "${o.timeout_ms}" }, "No limit", k, { move x => .SetSlot { slot: .Timeout, text: move x } })
+    flag(mut v, "redirects", "Follow redirects", o.follow_redirects, .FollowRedirects, k)
+    flag(mut v, "history", "Keep responses in history", o.keep_history, .KeepHistory, k)
+}
+
+priv fn body_editor(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: gui.Look) {
+    let b = t.request.body
+    v.row("kinds", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..core.BODY_KINDS.len() { gui.quiet_button(mut v, "k$i", core.BODY_KINDS[i].label(), b.kind == core.BODY_KINDS[i], k, .SetBodyKind(i)) }
+        v.space()
+        if b.kind is .Json { gui.quiet_button(mut v, "format", "Format", false, k, .Format) }
+    }
+    match b.kind {
+        .None => centered(mut v, "This request has no body.", k)
+        .Json | .Text => {
+            let (w, h) = gui.area_size(s, .Body)
+            gui.code_area(mut v, "body", "Body", t.body, .Body, w, h, s.cell, k.p)
+        }
+        .Form => scrolled(mut v, "form", { mut v => pair_table(mut v, "form", .Form, b.form, "Field", "Value", k) })
+        .File => scrolled(mut v, "file", { mut v =>
+            v.row("pick", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                gui.entry(mut v, "path", "Path to a file", b.file, .Fill, k, ui.FACE_MONO, { move x => .SetSlot { slot: .File, text: move x } })
+                gui.main_button(mut v, "choose", "Choose…", .Secondary, k, .ChooseFile(.None))
+            }
+        })
+        .Multipart => scrolled(mut v, "parts", { mut v => part_table(mut v, b.parts, k) })
+    }
+}
+
+priv fn part_table(mut v: ui.View<gui.Msg>, parts: Vec<core.Part>, k: gui.Look) {
+    for i in 0..parts.len() + 1 {
+        let blank = i == parts.len()
+        let is_file = !blank && parts[i].is_file
+        v.row_ix(i, ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            if blank { v.spacer("check", .Fixed(20.0), .Fixed(20.0)) } else { check(mut v, "check", "Send ${parts[i].name}", parts[i].enabled, k, .Part { at: i, edit: .Toggle }) }
+            gui.entry(mut v, "name", "Field", if blank { "" } else { parts[i].name }, .Fill, k, ui.FACE_MONO, { move x => .Part { at: i, edit: .Name(move x) } })
+            gui.quiet_button(mut v, "kind", if is_file { "File" } else { "Text" }, false, k, .Part { at: i, edit: .Kind })
+            gui.entry(mut v, "value", if is_file { "Path" } else { "Value" }, if blank { "" } else { parts[i].value }, .Fill, k, ui.FACE_MONO, { move x => .Part { at: i, edit: .Value(move x) } })
+            if is_file { gui.icon_button(mut v, "choose", "Choose a file", "folder", k, .ChooseFile(.Some(i))) }
+            if blank { v.spacer("remove", .Fixed(26.0), .Fixed(20.0)) } else { gui.icon_button(mut v, "remove", "Remove ${parts[i].name}", "xmark", k, .Part { at: i, edit: .Remove }) }
+        }
+    }
+}
+
+priv fn graphql_editor(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: gui.Look) {
+    v.row("tools", ui.Box { h: .Fixed(gui.BAR_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(gui.PAD, 0.0) }) { mut v =>
+        gui.entry(mut v, "operation", "Operation name (optional)", t.request.graphql.operation, .Fixed(200.0), k, ui.FACE_MONO, { move x => .SetSlot { slot: .Operation, text: move x } })
+        v.space()
+        gui.quiet_button(mut v, "schema", "Schema", false, k, .Show(.Schema))
+    }
+    let (w, h) = gui.area_size(s, .Query)
+    gui.code_area(mut v, "query", "Query", t.query, .Query, w, h, s.cell, k.p)
+    gui.line_h(mut v, "between", k)
+    v.row("variables_bar", ui.Box { h: .Fixed(gui.BAR_H - 1.0), align: .Center, pad: ui.Insets.xy(gui.PAD, 0.0) }) { mut v =>
+        gui.words(mut v, "title", "Variables", 12.5, ui.FACE_MEDIUM, k.p.muted)
+        v.space()
+        gui.quiet_button(mut v, "format", "Format", false, k, .Format)
+    }
+    let size = gui.area_size(s, .Variables)
+    gui.code_area(mut v, "variables", "Variables", t.variables, .Variables, size.0, size.1, s.cell, k.p)
+}
+
+pub fn centered(mut v: ui.View<gui.Msg>, text: str, k: gui.Look) {
+    v.col("centered", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(k.p.muted) })
+        v.text("text", text, st)
+    }
+}

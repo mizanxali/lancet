@@ -146,6 +146,18 @@ struct Data {
     file: Option<str> = .None
 }
 
+pub fn looks_like_curl(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("curl ") || t.starts_with("$$ curl ")
+}
+
+/// Repairs a command that was pasted into a one-line field, where each `\` line break has
+/// turned into a backslash and spaces.
+pub fn unfold_curl(text: str) -> str {
+    if text.contains("\n") { return text.clone() }
+    text.replace("\\  ", " ").replace("\\ -", " -")
+}
+
 pub fn parse_curl(text: str) -> core.Curl fails { core.CurlError } {
     let words = core.split_shell(text)?
     if !words.is_empty() && (words[0] == "$$" || words[0] == "%") { let _ = try words.remove(0) }

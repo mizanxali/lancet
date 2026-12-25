@@ -1,0 +1,261 @@
+/// What the window knows, and everything that can happen to it.
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum Section { Params, Headers, Body, Auth, Vars, Options }
+
+@derive(Copy, Eq, Show)
+pub enum Shown { Body, Headers, Sent, Timing, Past }
+
+/// The text areas a tab has.
+@derive(Copy, Eq, Show)
+pub enum Area { Body, Query, Variables, Response }
+
+/// The tables of names and values. Folder ones belong to the folder being edited.
+@derive(Copy, Eq, Show)
+pub enum Table { Params, Headers, Vars, Form, FolderHeaders, FolderVars }
+
+/// Plain text settings that live in the request or folder being edited.
+@derive(Copy, Eq, Show)
+pub enum Slot { Name, Url, User, Password, Token, KeyName, KeyValue, File, Timeout, Operation }
+
+@derive(Copy, Eq, Show)
+pub enum Flag { KeyInQuery, FollowRedirects, KeepHistory }
+
+@derive(Copy, Eq, Show)
+pub enum Menu { Method, Protocol, Environment, More, Workspace }
+
+@derive(Copy, Eq, Show)
+pub enum Victim { Request { id: i64 }, Folder { id: i64 }, Environment { id: i64 }, Workspace { id: i64 } }
+
+@derive(Eq, Show)
+pub enum Panel {
+    None
+    Palette
+    Environments
+    Cookies
+    Settings
+    Folder { id: i64 }
+    /// The filled-in request as a curl command.
+    Preview { text: str, problems: Vec<str> }
+    Schema
+    Confirm { what: str, victim: gui.Victim }
+    NewWorkspace
+}
+
+/// Mouse and keyboard, as a text area needs them.
+@derive(Eq, Show)
+pub enum CodeEvent {
+    Down { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Up
+    Wheel { dy: f32 }
+    Edit { edit: gui.Edit, extend: bool }
+    Text { text: str }
+    Composing { text: str }
+    Focus
+    Blur
+}
+
+@derive(Eq, Show)
+pub enum PairEdit { Name { text: str }, Value { text: str }, Toggle, Remove, Kind }
+
+pub enum Msg {
+    // The tree
+    Open { id: i64 }
+    NewRequest { folder: Option<i64> }
+    NewFolder { parent: Option<i64> }
+    ToggleFolder { id: i64 }
+    Duplicate
+    MoveTo { folder: Option<i64> }
+    Ask { what: str, victim: gui.Victim }
+    Delete { victim: gui.Victim }
+    Filter { text: str }
+    // Tabs
+    ShowTab { at: u64 }
+    CloseTab { at: u64 }
+    CloseActive
+    StepTab { back: bool }
+    // The request
+    SetSlot { slot: gui.Slot, text: str }
+    Flip { flag: gui.Flag }
+    OpenMenu { menu: gui.Menu }
+    CloseMenu
+    PickMethod { at: u64 }
+    PickProtocol { at: u64 }
+    PickEnvironment { id: Option<i64> }
+    PickWorkspace { id: i64 }
+    SetSection { section: gui.Section }
+    SetBodyKind { at: u64 }
+    SetAuthKind { at: u64 }
+    Pair { table: gui.Table, at: u64, edit: gui.PairEdit }
+    Part { at: u64, edit: gui.PairEdit }
+    ChooseFile { part: Option<u64> }
+    Code { area: gui.Area, event: gui.CodeEvent }
+    Format
+    Send
+    Stop
+    // The response
+    SetShown { shown: gui.Shown }
+    Search { text: str }
+    OpenSearch
+    Match { back: bool }
+    CloseSearch
+    SaveBody
+    CopyBody
+    CopyText { text: str }
+    ShowPast { id: i64 }
+    SetDraft { text: str }
+    SendDraft
+    PickEvent { at: u64 }
+    // Panels
+    Show { panel: gui.Panel }
+    Dismiss
+    PaletteText { text: str }
+    PaletteMove { back: bool }
+    PaletteRun { at: Option<u64> }
+    CopyCurl { reveal: bool }
+    PasteCurl
+    LoadSchema
+    UseField { operation: str, field: core.GqlField }
+    PickType { name: str }
+    NewEnvironment
+    PickEnvironmentRow { id: Option<i64> }
+    RenameEnvironment { id: i64, name: str }
+    NewVariable
+    Variable { id: i64, edit: gui.PairEdit }
+    DropCookie { id: i64 }
+    ClearCookies
+    ClearHistory
+    AddWorkspace
+    SetEntry { text: str }
+    SetTheme { light: bool }
+    AddCertificate
+    ClearCertificates
+    // The machinery
+    News
+    Save
+    Resized { info: ui.WindowInfo }
+    DragSplit { x: f32, y: f32 }
+    HideNotice { ticket: u64 }
+    FocusUrl
+}
+
+/// One line in the log of an event stream or WebSocket.
+@derive(Eq, Show)
+pub struct LogLine { pub at: i64, pub kind: str, pub text: str }
+
+/// An open request.
+pub struct Tab {
+    pub request_id: i64
+    pub folder_id: Option<i64>
+    pub request: core.Request
+    pub section: gui.Section = .Params
+    pub shown: gui.Shown = .Body
+    pub body: gui.Code
+    pub query: gui.Code
+    pub variables: gui.Code
+    pub outcome: Option<app.Outcome> = .None
+    pub response: gui.Code
+    /// The response as it came, for saving and copying.
+    pub past: Vec<store.Past> = []
+    /// The send or stream in progress.
+    pub ticket: Option<u64> = .None
+    pub started: i64 = 0
+    pub problems: Vec<str> = []
+    pub searching: bool = false
+    pub log: Vec<gui.LogLine> = []
+    pub picked: Option<u64> = .None
+    pub live: bool = false
+    pub draft: str = ""
+    pub schema: Option<core.Schema> = .None
+    pub schema_type: str = ""
+    pub unsaved: bool = false
+}
+
+/// Work for a background thread.
+pub enum Job {
+    Send { ctx: app.Context, request: core.Request, cols: u64 }
+    Stream { ctx: app.Context, request: core.Request }
+    Schema { ctx: app.Context, request: core.Request }
+}
+
+/// What background threads report back.
+pub enum Report {
+    Done { outcome: app.Outcome, response: gui.Code }
+    Failed { why: str }
+    Event { event: net.StreamEvent }
+    Over
+    Schema { schema: core.Schema }
+}
+
+pub struct News { pub ticket: u64, pub report: gui.Report }
+
+pub struct State {
+    pub database: str
+    pub home: str = ""
+    pub workspace: i64
+    pub workspaces: Vec<store.Workspace> = []
+    pub folders: Vec<store.Folder> = []
+    pub entries: Vec<store.Entry> = []
+    pub closed_folders: Vec<i64> = []
+    pub filter: str = ""
+    pub environments: Vec<store.Environment> = []
+    pub environment: Option<i64> = .None
+    pub variables: Vec<store.Variable> = []
+    /// Values of secret variables, only while the environment panel is open.
+    pub secrets: Map<i64, str> = Map.new()
+    pub env_row: Option<i64> = .None
+    pub cookies: Vec<store.Cookie> = []
+    pub folder: Option<store.Folder> = .None
+    pub tabs: Vec<gui.Tab> = []
+    pub active: u64 = 0
+    pub menu: Option<gui.Menu> = .None
+    pub panel: gui.Panel = .None
+    pub entry: str = ""
+    pub palette_at: u64 = 0
+    pub certificates: u64 = 0
+    pub light: bool = false
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    /// The request pane's share of the space it splits with the response.
+    pub split: f32 = 0.5
+    /// The width of one character in text areas.
+    pub cell: f32 = 7.2
+    /// The native window, for the clipboard. Zero in tests.
+    pub window: u64 = 0
+    pub notice: str = ""
+    pub notice_ticket: u64 = 0
+    pub next_ticket: u64 = 1
+    pub saving: bool = false
+    // Picked up by the main loop after every message.
+    pub jobs: Vec<(u64, gui.Job)> = []
+    /// Secret values by Keychain account, read on this thread for the workers to use.
+    pub vault: Map<str, str> = Map.new()
+    pub stops: Vec<u64> = []
+    pub commands: Vec<(u64, net.StreamCommand)> = []
+    pub quit: bool = false
+}
+
+pub fn State.theme(s: gui.State) -> ui.tokens.Theme { if s.light { .Light } else { .Dark } }
+
+pub fn State.place(s: gui.State, folder: Option<i64>) -> app.Place {
+    app.Place { workspace: s.workspace, folder, environment: s.environment }
+}
+
+pub fn State.has_tab(s: gui.State) -> bool { s.active < s.tabs.len() }
+
+pub fn Tab.of(e: store.Entry) -> gui.Tab {
+    let r = e.request.clone()
+    let templates: gui.Lang = if r.body.kind is .Json { .Json } else { .Plain }
+    gui.Tab {
+        request_id: e.id
+        folder_id: e.folder_id
+        body: gui.Code.new(r.body.text, templates, false)
+        query: gui.Code.new(r.graphql.query, .GraphQl, false)
+        variables: gui.Code.new(r.graphql.variables, .Json, false)
+        response: gui.Code.new("", .Plain, true)
+        section: if r.protocol is .GraphQl || r.body.kind != core.BodyKind.None { .Body } else { .Params }
+        request: move r
+    }
+}

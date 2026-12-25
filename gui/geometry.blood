@@ -1,0 +1,69 @@
+/// Sizes shared by drawing and by the update step, which has to know how much text fits.
+namespace gui
+
+pub const SIDEBAR: f32 = 248.0
+pub const TABS_H: f32 = 38.0
+pub const URL_H: f32 = 52.0
+pub const BAR_H: f32 = 38.0
+pub const PAD: f32 = 12.0
+pub const ROW_H: f32 = 18.0
+pub const GUTTER: f32 = 44.0
+
+@derive(Copy)
+pub struct Geometry {
+    pub main_w: f32
+    /// Side by side, or one above the other in a narrow window.
+    pub stacked: bool
+    pub request_w: f32
+    pub request_h: f32
+    pub response_w: f32
+    pub response_h: f32
+}
+
+pub fn geometry(s: gui.State) -> gui.Geometry {
+    let main_w = std.num.max(s.w - SIDEBAR - 1.0, 200.0f32)
+    let h = std.num.max(s.h - TABS_H - URL_H - 2.0, 120.0f32)
+    if main_w < 760.0 {
+        let top = std.num.clamp(h * s.split, 90.0f32, std.num.max(h - 90.0, 91.0f32))
+        return gui.Geometry { main_w, stacked: true, request_w: main_w, request_h: top, response_w: main_w, response_h: h - top - 1.0 }
+    }
+    let left = std.num.clamp(main_w * s.split, 280.0f32, main_w - 280.0)
+    gui.Geometry { main_w, stacked: false, request_w: left, request_h: h, response_w: main_w - left - 1.0, response_h: h }
+}
+
+/// The size of a text area.
+pub fn area_size(s: gui.State, area: gui.Area) -> (f32, f32) {
+    let g = gui.geometry(s)
+    let searching = s.has_tab() && s.tabs[s.active].searching
+    match area {
+        .Body => (g.request_w, at_least(g.request_h - BAR_H * 2.0))
+        .Query => (g.request_w, at_least((g.request_h - BAR_H * 3.0) * 0.68))
+        .Variables => (g.request_w, at_least((g.request_h - BAR_H * 3.0) * 0.32))
+        .Response => (g.response_w, at_least(g.response_h - BAR_H * 2.0 - (if searching { BAR_H } else { 0.0 })))
+    }
+}
+
+priv fn at_least(h: f32) -> f32 { std.num.max(h, 40.0f32) }
+
+/// Whole rows that fit in a text area.
+pub fn area_rows(s: gui.State, area: gui.Area) -> u64 { std.num.max((gui.area_size(s, area).1 / ROW_H).to_u64(), 1u64) }
+
+/// Characters that fit across a text area.
+pub fn area_cols(s: gui.State, area: gui.Area) -> u64 {
+    std.num.max(((gui.area_size(s, area).0 - GUTTER - PAD) / s.cell).to_u64(), 8u64)
+}
+
+/// Wraps every text area of the active tab to its current width.
+pub fn refit(mut s: gui.State) {
+    if !s.has_tab() { return }
+    let body = gui.area_cols(s, .Body)
+    let query = gui.area_cols(s, .Query)
+    let response = gui.area_cols(s, .Response)
+    let rows = gui.area_rows(s, .Response)
+    let i = s.active
+    s.tabs[i].body.fit(body)
+    s.tabs[i].query.fit(query)
+    s.tabs[i].variables.fit(query)
+    s.tabs[i].response.fit(response)
+    s.tabs[i].response.clamp(rows)
+}

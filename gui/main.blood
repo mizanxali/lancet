@@ -1,0 +1,158 @@
+/// The Lancet app: one window, and a few threads that do the waiting.
+namespace gui
+
+/// How many sends and streams can run at once.
+const WORKERS: u64 = 6
+
+/// One job on its way to a worker, with the means to stop and steer it.
+linear struct Task {
+    ticket: u64
+    job: gui.Job
+    secrets: Map<str, str>
+    cancel: std.tasks.CancelSource
+    commands: std.sync.Channel<net.StreamCommand>
+}
+
+/// What the main loop holds on to while a job runs.
+linear struct Running {
+    ticket: u64
+    cancel: std.tasks.CancelSource
+    commands: std.sync.Sink<net.StreamCommand>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            let path = app.database_path(if args.len() == 2 && args[0] == "--db" { args[1] } else { "" })?
+            provide {
+                std.tasks.PoolTasks, http.DnsLookup, net.ExtraRoots(app.roots_path(path)), net.Engine.Live
+                sql.sqlite.Open(path, app.open_options()), ui.desktop.CredentialHost.Live, ui.desktop.Host.Live, ui.WindowHost, gui.Prompter.Silent
+            } {
+                app.back_up(path)?
+                let first = store.prepare()?
+                let chosen = std.num.parse_i64(store.setting("workspace")? ?? "") ?? first
+                let known = store.workspaces()?.any({ w => w.id == chosen })
+                let s = gui.State { database: path.clone(), home: std.sys.Env.var("HOME") ?? "", workspace: if known { chosen } else { first } }
+                gui.load(mut s)?
+                gui.restore(mut s)?
+                gui.run(move s, false)?
+            }
+        } catch {
+            std.sys.IoError { path, kind } => complain("$path: ${std.text.show(kind)}")
+            _e => complain("The database couldn't be opened. Is another copy of Lancet busy with it?")
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("lancet: $message")
+    1
+}
+
+/// What a rehearsal wants next.
+pub enum Cue {
+    Nothing
+    Say { msg: gui.Msg }
+    /// Saves a picture of the window.
+    Shot { path: str }
+    Quit
+}
+
+/// Asked after every turn of the main loop. Rehearsals use it to drive a window nobody sees.
+pub service gui.Prompter {
+    /// `busy` says whether the active tab is waiting for something.
+    fn cue(busy: bool) -> gui.Cue
+}
+
+/// For real use: never asks for anything.
+pub layer gui.Prompter.Silent: gui.Prompter { fn cue(busy: bool) -> gui.Cue { .Nothing } }
+
+/// Runs the window until it closes. Workers get their jobs over one channel and report over
+/// another, then write a byte to a socket the window is watching.
+pub fn run(move s: gui.State, hidden: bool) -> u8
+    needs { sql.Db, net.Engine, gui.Prompter, std.tasks.Tasks, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let (bell, ring) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move bell)
+    defer std.sys.Net.close_quiet(move ring)
+    let tasks: std.sync.Channel<Task> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<gui.News> = std.sync.Channel.unbounded()
+    defer news.release()
+    let runner = if hidden { ui.app.Runner.open_headless<ui.app.Main, gui.Msg>() } else { ui.app.Runner.open<ui.app.Main, gui.Msg>() }
+    if hidden { runner.set_idle_wait_ms(20) }
+    defer runner.close()
+    let opened = false
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..WORKERS { crew.push_linear(fork { gui.work(tasks, news, ring) }) }
+        let running: Vec<Running> = Vec.new_linear()
+        let bell_fd = bell.borrow().raw_fd()
+        while runner.next(mut s,
+            { state, mut sh =>
+                sh.window_with(ui.app.MAIN, "Lancet", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size { w: state.w, h: state.h }, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }) }
+                    theme: state.theme(), capacity: 4096
+                })
+                sh.on_change({ info => .Resized(info) })
+                sh.fd(bell_fd, .News)
+            },
+            { _id, state, mut v => gui.draw(state, mut v) },
+            { mut state, move msg, mut cmds =>
+                if msg is .News {
+                    let rx = std.bytes.Bytes.with_capacity(256)
+                    let _ = std.sys.Net.recv_upto(bell, mut rx, 256) ?? 0
+                    while news.try_recv() is .Ok(n) { gui.hear(mut state, move n, mut cmds) }
+                } else { gui.update(mut state, move msg, mut cmds) }
+            }) {
+            if !opened {
+                opened = true
+                s.window = runner.window_handle(ui.app.MAIN)
+                let cell = ui.WindowHost.measure_text(s.window, std.bytes.of_str("0000000000"), 12.0, ui.FACE_MONO.to_u64(), []) / 10.0
+                if cell > 4.0 && cell < 14.0 { s.cell = cell }
+                gui.refit(mut s)
+                runner.invalidate(ui.app.MAIN)
+            }
+            let cue = gui.Prompter.cue(s.has_tab() && s.tabs[s.active].ticket is .Some(_))
+            if cue is .Shot(picture) { let _ = ui.WindowHost.screenshot(s.window, std.bytes.of_str(picture)) }
+            if cue is .Quit { s.quit = true }
+            if move cue is .Say(msg) {
+                let _ = runner.send(mut s, ui.app.MAIN, move msg, { mut state, move m, mut cmds => gui.update(mut state, move m, mut cmds) })
+                runner.invalidate(ui.app.MAIN)
+            }
+            if s.quit { runner.request_quit() }
+            for j in std.mem.take(mut s.jobs) {
+                let commands: std.sync.Channel<net.StreamCommand> = std.sync.Channel.unbounded()
+                let cancel = std.tasks.CancelSource.new()
+                running.push_linear(Running { ticket: j.0, cancel: cancel.share(), commands: commands.sink() })
+                match move tasks.send(Task { ticket: j.0, job: j.1.clone(), secrets: s.vault.clone(), cancel: move cancel, commands: move commands }) {
+                    .Ok(_) => {}
+                    .Err(back) => match move back { .Full(t) => drop_task(move t), .Closed(t) => drop_task(move t) }
+                }
+            }
+            for t in std.mem.take(mut s.stops) { for r in running { if r.ticket == t { r.cancel.cancel() } } }
+            for c in std.mem.take(mut s.commands) { for r in running { if r.ticket == c.0 { let _ = r.commands.send(c.1.clone()) } } }
+        }
+        running.drain_with { move r =>
+            r.cancel.cancel()
+            drop_running(move r)
+        }
+        tasks.close()
+        crew.drain_with { move t => t.join_ok() }
+    }
+    tasks.close_drain { move t => drop_task(move t) }
+    gui.save_tab(mut s) ?? ()
+    0
+}
+
+priv fn drop_running(move r: Running) {
+    let Running { ticket: _, cancel, commands } = move r
+    cancel.close()
+    commands.release()
+}
+
+priv fn drop_task(move t: Task) {
+    let Task { ticket: _, job: _, secrets: _, cancel, commands } = move t
+    cancel.close()
+    commands.release()
+}

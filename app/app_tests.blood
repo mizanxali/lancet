@@ -24,10 +24,10 @@ priv layer FakeNet(replies: Vec<(str, u16, str)>): net.Engine, Asked {
     fn converse(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>) {}
 }
 
-priv bundle Fakes = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, sql.sqlite.Memory, ui.desktop.CredentialHost.Memory }
+priv bundle Fakes = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, ui.desktop.CredentialHost.Memory }
 
 priv fn go(ws: i64, r: core.Request) -> app.Outcome
-    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
     app.send(app.Context { place: app.Place { workspace: ws } }, r, cancel)?

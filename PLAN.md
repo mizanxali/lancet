@@ -1,5 +1,8 @@
 # Lancet plan
 
+> **Status, 2026-12-25:** the first version (0.1.0) is built. [What changed](#what-changed-while-building)
+> lists where it differs from this plan.
+
 A local API client in the spirit of Hoppscotch and Yaak, written in Blood.
 No account, no cloud, no telemetry.
 
@@ -42,7 +45,7 @@ The rest comes from reading the docs and source, and shapes the design:
 | The pooled client is HTTP/1.1 only | HTTP/1.1 first. HTTP/2 exists as a separate socket API. |
 | Request bodies are held in memory, and there is no multipart encoder | Write the encoder. Cap file uploads. |
 | No timing breakdown in responses | Dial and handshake ourselves, then use `HttpStream.open_fd` / `open_tls` |
-| The text editor has no syntax highlighting | Plain editor with format and validate. Highlight responses only. |
+| The text editor has no syntax highlighting | We drew our own (see the end) |
 | Right-clicks never reach the app | No context menus. Use "..." menus and shortcuts. |
 | `bsqlite`'s clock is stopped until set, and foreign keys are off by default | Set both in the one function that opens the database |
 | Pre-alpha, with four releases in three days | Pin the toolchain. Upgrade on purpose, never by accident. |
@@ -124,53 +127,53 @@ Each one ends with something usable and `blood check`, `blood lint` and `blood t
 
 Set up the repo, workspace, pinned toolchain and four small spikes:
 
-- [ ] Our own dial gives DNS, connect, TLS and first-byte timings, and a custom CA works against a local TLS 1.3 server
-- [ ] We control the exact headers sent, including `Host`, `User-Agent` and duplicates
-- [ ] A 5 MB JSON response scrolls smoothly with highlighting, and a worker can wake and cancel through the window loop
-- [ ] The app and CLI can both write to one database without lost writes
+- [x] Our own dial gives DNS, connect, TLS and first-byte timings, and a custom CA works against a local TLS 1.3 server
+- [x] We control the exact headers sent, including `Host`, `User-Agent` and duplicates
+- [x] A 5 MB JSON response scrolls smoothly with highlighting, and a worker can wake and cancel through the window loop
+- [x] The app and CLI can both write to one database without lost writes
 
 **Stop and rethink if** the large response view or the timings spike fails.
 
 ### 1. Core and CLI
 
-- [ ] Request model, variables, templates, cURL parse and print
-- [ ] `store` with migrations, `net` with HTTP, redirects, cookies and decompression
-- [ ] Bodies: JSON, text, form, multipart, file
-- [ ] Auth: none, basic, bearer, API key
-- [ ] `lancet curl '<command>'` saves a request, `lancet run <request> -e <env>` sends it
+- [x] Request model, variables, templates, cURL parse and print
+- [x] `store` with migrations, `net` with HTTP, redirects, cookies and decompression
+- [x] Bodies: JSON, text, form, multipart, file
+- [x] Auth: none, basic, bearer, API key
+- [x] `lancet curl '<command>'` saves a request, `lancet run <request> -e <env>` sends it
 
 **Done when** a pasted cURL command can be saved, run and found in history from the terminal.
 
 ### 2. The app
 
-- [ ] Sidebar tree, request tabs, URL bar, params/headers/body/auth editors
-- [ ] Response view: highlighted body, raw, headers, timings, redirects, search, save to file
-- [ ] Send, cancel, autosave, history
-- [ ] Shortcuts and a command palette (`pkg/fuzzy`)
+- [x] Sidebar tree, request tabs, URL bar, params/headers/body/auth editors
+- [x] Response view: highlighted body, raw, headers, timings, redirects, search, save to file
+- [x] Send, cancel, autosave, history
+- [x] Shortcuts and a command palette (`pkg/fuzzy`)
 
 **Done when** you can do a normal day's HTTP work without opening another client.
 
 ### 3. Environments and chaining
 
-- [ ] Environment switcher and editor, with secrets in the Keychain
-- [ ] `response(...)` in the app and CLI, with loop detection
-- [ ] Resolved preview, copy as cURL, cookie manager, custom CA setting
+- [x] Environment switcher and editor, with secrets in the Keychain
+- [x] `response(...)` in the app and CLI, with loop detection
+- [x] Resolved preview, copy as cURL, cookie manager, custom CA setting
 
 **Done when** a login request feeds its token to others with no copying.
 
 ### 4. GraphQL and streams
 
-- [ ] GraphQL: query and variables editors, introspection, schema browser
-- [ ] SSE: live event list, reconnect
-- [ ] WebSocket: connect, send text and binary, message log, close codes
+- [x] GraphQL: query and variables editors, introspection, schema browser
+- [x] SSE: live event list, reconnect
+- [x] WebSocket: connect, send text and binary, message log, close codes
 
 **Done when** all three work against local test servers and one public endpoint each.
 
 ### 5. Daily-driver polish
 
-- [ ] Clear messages for DNS, refused, timeout, TLS version and certificate failures
-- [ ] History limits and cleanup, database backup
-- [ ] Light and dark themes, keyboard-only use, VoiceOver labels
+- [x] Clear messages for DNS, refused, timeout, TLS version and certificate failures
+- [x] History limits and cleanup, database backup before migrations
+- [x] Light and dark themes, keyboard-only use, VoiceOver labels
 
 ## Testing
 
@@ -197,3 +200,24 @@ Say so if you disagree. All are cheap to change before milestone 1.
 - History keeps the last 50 responses per request, and 10 MB per body.
 - Requests autosave. There is no save button.
 - Private and plain `http://` addresses are allowed, since local development is the main use.
+
+## What changed while building
+
+| Planned | Built | Why |
+|---|---|---|
+| Plain request editor, colours only in responses | One text area of our own (`gui/code.blood`) with colours, undo and search for both | `ui` hands over raw key, pointer and text events, so this was simpler than its multi-line editor |
+| `HttpStream` over our own dial | Our own HTTP/1.1 exchange over `http.Tls` | `HttpStream` always writes its own `Host` and knows only fixed methods |
+| A `Repo` service with an in-memory layer | Functions over `sql.Db` | `sql.sqlite.Memory` already is that layer |
+| No database work on the window's thread | Small reads and writes happen there | They take well under a frame. Sending, layout of big bodies and streams stay on workers. |
+| `stream_event` table | Not built | Event stream and WebSocket logs live only as long as the tab |
+| A fixture per old schema version | A backup test | There is only one version so far |
+
+Measured on an M-series Mac: scrolling a 5 MB response (500,000 lines) takes about 0.5 ms a frame
+before the GPU, in a build without optimisation.
+
+### Not checked
+
+- The app in daily use by hand. It was driven by tests, off screen, and in a real window that was never shown.
+- VoiceOver. Controls have labels, but nobody has listened to them.
+- Whether macOS asks for permission when the app reads a secret the command saved, or after a rebuild.
+- File dialogs, which need someone to click them.

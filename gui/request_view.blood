@@ -66,9 +66,12 @@ pub fn pair_table(mut v: ui.View<gui.Msg>, key: str, table: gui.Table, pairs: Ve
 pub fn check(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: gui.Look, move msg: gui.Msg) {
     let st = v.style(ui.Style {
         radius: 5.0, border_w: 1.0, border: .Some(if on { k.p.accent } else { k.p.faint }), bg: .Some(if on { k.p.accent } else { k.p.field })
-        color: .Some(k.p.on_accent), hover_border: .Some(k.p.accent), font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+        hover_border: .Some(k.p.accent), pressed_border: .Some(k.p.accent)
     })
-    v.button_box(key, if on { "✓" } else { "" }, .Fixed(18.0), .Fixed(18.0), st, move msg)
+    v.stack(key, ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        if on { v.system_symbol("tick", "checkmark", 14.0, 10.0, 7, .Color(k.p.on_accent)) }
+    }
     v.describe(if on { ui.CHECKED } else { 0 }, label)
 }
 

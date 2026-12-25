@@ -175,3 +175,54 @@ test "an event stream delivers events, reconnects with the last id and stops whe
         got.release()
     }
 }
+
+/// Accepts one WebSocket, greets it, reads one frame, then closes with a code.
+priv fn serve_ws_once(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    let rx = std.bytes.Bytes.with_capacity(65_536)
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+    let head = parse_request_key(rx.to_str() ?? "")
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(head)}\r\n\r\n")) ?? ()
+    std.sys.Net.send(fd, [0x81, 2, 'h', 'i']) ?? ()
+    // Longer than one polling slice, so a quiet spell is part of the test.
+    pause(150_000_000)
+    let frame = std.bytes.Bytes.with_capacity(256)
+    let _ = std.sys.Net.recv_upto(fd, mut frame, 256) ?? 0
+    std.sys.Net.send(fd, [0x88, 5, 0x0F, 0xA1, 'b', 'y', 'e']) ?? ()
+    pause(50_000_000)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn parse_request_key(head: str) -> str {
+    for line in head.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("sec-websocket-key:") { return core.cut(line, 18, line.len()).trim() }
+    }
+    ""
+}
+
+test "a WebSocket survives silence, sends what it is given and reports the close code" {
+    provide { Real } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let got: std.sync.Channel<net.StreamEvent> = std.sync.Channel.unbounded()
+        let commands: std.sync.Channel<net.StreamCommand> = std.sync.Channel.unbounded()
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let _ = commands.send(.Text("hello"))
+        let o = request("GET", "ws://127.0.0.1:$port/chat")
+        o.protocol = .WebSocket
+        scope {
+            let server = fork { serve_ws_once(listener) }
+            let sink = got.sink()
+            net.Engine.converse(o, net.SendOptions {}, cancel, commands, sink)
+            sink.release()
+            server.join_ok()
+        }
+        let events = got.into_vec()
+        assert events.len() == 4 && events[0] is .Opened(_)
+        assert events.contains(net.StreamEvent.Message { event: "", id: "", text: "hi" }) && events.contains(net.StreamEvent.Sent("hello"))
+        assert events[3] == net.StreamEvent.Closed { code: 4001, reason: "bye" }
+        commands.release()
+    }
+}

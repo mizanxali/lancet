@@ -74,16 +74,16 @@ pub fn short_words(mut v: ui.View<gui.Msg>, key: str, text: str, w: ui.Sizing, s
     v.text_box(key, text, w, .Fixed(size + 7.0), st)
 }
 
-pub fn field_style(mut v: ui.View<gui.Msg>, k: Look, face: u8) -> ui.StyleId {
+pub fn field_style(mut v: ui.View<gui.Msg>, k: Look, face: u8, blank: bool) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(k.p.field), color: .Some(k.p.text), border_w: 1.0, border: .Some(k.p.line), pressed_border: .Some(k.p.accent)
+        bg: .Some(k.p.field), color: .Some(if blank { k.p.faint } else { k.p.text }), caret_ink: .Some(k.p.accent), border_w: 1.0, border: .Some(k.p.line), pressed_border: .Some(k.p.accent)
         radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.sized(if face == ui.FACE_MONO { 12.0 } else { 13.0 }, face)
     })
 }
 
 /// A one-line text field. `label` shows while it is empty and names it for VoiceOver.
 pub fn entry(mut v: ui.View<gui.Msg>, key: str, label: str, value: str, w: ui.Sizing, k: Look, face: u8, send: (move str) -> gui.Msg) {
-    let style = field_style(mut v, k, face)
+    let style = field_style(mut v, k, face, value.is_empty())
     v.field(key, label, value, ui.FieldSpec { w, h: .Fixed(28.0), font: .Some(ui.Font.sized(if face == ui.FACE_MONO { 12.0 } else { 13.0 }, face)), style }, send)
 }
 
@@ -97,12 +97,26 @@ pub fn quiet_button(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: 
     v.button_styled(key, label, st, move msg)
 }
 
+/// A small button with an SF Symbol. `label` is what VoiceOver reads.
 pub fn icon_button(mut v: ui.View<gui.Msg>, key: str, label: str, symbol: str, k: Look, move msg: gui.Msg) {
-    ui.kit.icon_button(mut v, key, label, symbol, .Sm, .Ghost, k.theme, move msg)
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
+    v.stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", symbol, 16.0, 12.0, 5, .Color(k.p.muted))
+    }
+    v.describe(0, label)
 }
 
-pub fn main_button(mut v: ui.View<gui.Msg>, key: str, label: str, kind: ui.kit.ButtonKind, k: Look, move msg: gui.Msg) {
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Md }, k.theme, move msg)
+pub enum Weight { Primary, Secondary, Danger }
+
+pub fn main_button(mut v: ui.View<gui.Msg>, key: str, label: str, weight: gui.Weight, k: Look, move msg: gui.Msg) {
+    let base = ui.Style { radius: 7.0, pad: ui.Insets.xy(13.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+    let st = v.style(match weight {
+        .Primary => ui.Style { bg: .Some(k.p.accent), hover_bg: .Some(ui.Color.mix_srgb(k.p.accent, k.p.text, 0.18)), pressed_bg: .Some(ui.Color.mix_srgb(k.p.accent, k.p.bg, 0.18)), color: .Some(k.p.on_accent), ..base }
+        .Secondary => ui.Style { bg: .Some(k.p.field), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen), color: .Some(k.p.text), border_w: 1.0, border: .Some(k.p.line), ..base }
+        .Danger => ui.Style { bg: .Some(k.p.field), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen), color: .Some(k.p.bad), border_w: 1.0, border: .Some(k.p.bad), ..base }
+    })
+    v.button_styled(key, label, st, move msg)
 }
 
 // The sidebar
@@ -113,7 +127,7 @@ priv fn sidebar(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
         v.row("top", ui.Box { h: .Fixed(TABS_H), align: .Center, pad: ui.Insets { left: 8.0, right: 6.0 } }) { mut v =>
             let name = "Workspace"
             for w in s.workspaces { if w.id == s.workspace { name = w.name.clone() } }
-            quiet_button(mut v, "workspace", "$name ⌄", false, k, .OpenMenu(.Workspace))
+            quiet_button(mut v, "workspace", "$name ▾", false, k, .OpenMenu(.Workspace))
             v.space()
             icon_button(mut v, "folder", "New folder", "folder.badge.plus", k, .NewFolder(.None))
             icon_button(mut v, "new", "New request", "plus", k, .NewRequest(.None))
@@ -142,7 +156,7 @@ priv fn branch(mut v: ui.View<gui.Msg>, s: gui.State, parent: Option<i64>, depth
         let st = tree_style(mut v, false, k)
         v.row("f${f.id}", ui.Box { h: .Fixed(27.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets { left: 7.0 + depth.to_f32() * 13.0, right: 2.0 } }) { mut v =>
             v.on_click(.ToggleFolder(f.id))
-            words(mut v, "arrow", if closed { "›" } else { "⌄" }, 12.0, ui.FACE_REGULAR, k.p.faint)
+            words(mut v, "arrow", if closed { "▸" } else { "▾" }, 10.0, ui.FACE_REGULAR, k.p.faint)
             short_words(mut v, "name", f.name, .Fill, 12.5, ui.FACE_MEDIUM, k.p.text)
             icon_button(mut v, "add", "New request in ${f.name}", "plus", k, .NewRequest(.Some(f.id)))
             icon_button(mut v, "edit", "Settings of ${f.name}", "ellipsis", k, .Show(.Folder(f.id)))
@@ -178,9 +192,12 @@ priv fn badge(mut v: ui.View<gui.Msg>, r: core.Request, k: Look) {
 priv fn tab_bar(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
     v.row("tabs", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         let room = std.num.max(s.w - SIDEBAR - 190.0, 120.0f32)
-        let n = std.num.max(s.tabs.len(), 1u64)
-        let each = std.num.clamp(room / n.to_f32() - 2.0, 44.0f32, 190.0f32)
-        for i in 0..s.tabs.len() {
+        // When they don't all fit, show the ones around the open tab.
+        let most = std.num.max((room / 112.0).to_u64(), 1u64)
+        let n = std.num.clamp(s.tabs.len(), 1u64, most)
+        let each = std.num.min(room / n.to_f32() - 2.0, 190.0f32)
+        let from = if s.active >= n { s.active + 1 - n } else { 0 }
+        for i in from..std.num.min(from + n, s.tabs.len()) {
             let on = i == s.active
             let st = tree_style(mut v, on, k)
             v.row("t${s.tabs[i].request_id}", ui.Box { w: .Fixed(each), h: .Fixed(28.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left: 9.0, right: 2.0 } }) { mut v =>
@@ -193,19 +210,19 @@ priv fn tab_bar(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
         v.space()
         let name = "No environment"
         for e in s.environments { if s.environment == .Some(e.id) { name = e.name.clone() } }
-        quiet_button(mut v, "env", "${net.shorten(name, 18)} ⌄", false, k, .OpenMenu(.Environment))
+        quiet_button(mut v, "env", "${net.shorten(name, 18)} ▾", false, k, .OpenMenu(.Environment))
     }
 }
 
 priv fn address_bar(mut v: ui.View<gui.Msg>, t: gui.Tab, k: Look) {
     v.row("bar", ui.Box { h: .Fixed(URL_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        quiet_button(mut v, "protocol", "${t.request.protocol.label()} ⌄", false, k, .OpenMenu(.Protocol))
+        quiet_button(mut v, "protocol", "${t.request.protocol.label()} ▾", false, k, .OpenMenu(.Protocol))
         if t.request.protocol is .Http | .Sse {
             let st = v.style(ui.Style {
                 pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(k.p.field), border_w: 1.0, border: .Some(k.p.line), hover_bg: .Some(k.p.hover)
                 font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(gui.method_color(t.request.method, k.p))
             })
-            v.button_styled("method", "${t.request.method} ⌄", st, .OpenMenu(.Method))
+            v.button_styled("method", "${t.request.method} ▾", st, .OpenMenu(.Method))
         }
         entry(mut v, "url", "Enter a URL or paste a curl command", t.request.url, .Fill, k, ui.FACE_MONO, { move x => .SetSlot { slot: .Url, text: move x } })
         v.on_key(.Enter, ui.Mods {}, .Send)
@@ -245,7 +262,8 @@ priv fn both_panes(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geo
 
 priv fn menu_layer(mut v: ui.View<gui.Msg>, s: gui.State, menu: gui.Menu, k: Look) {
     let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
-    v.button_box("menu_shade", "Close menu", .Fill, .Fill, shade, .CloseMenu)
+    v.button_box("menu_shade", "", .Fill, .Fill, shade, .CloseMenu)
+    v.describe(0, "Close menu")
     let items: Vec<(str, bool, gui.Msg)> = []
     let x: f32 = SIDEBAR + PAD
     let y: f32 = TABS_H + URL_H - 8.0

@@ -157,8 +157,14 @@ priv fn talk(mut conn: http.WsConn, host: str, cancel: std.tasks.CancelSource, c
                 }
             } catch { e => fail ws_failure(e, host) }
         }
-        let got = try { conn.next_event(std.sys.Clock.now() + SLICE_NS)? } catch { e => fail ws_failure(e, host) }
-        let .Some(event) = move got else { continue }
+        let got = try { conn.next_event(std.sys.Clock.now() + SLICE_NS)? } catch {
+            e => {
+                // Nothing arrived in this slice, which is how a quiet connection looks.
+                if e is .Transport(t) && t is .Timeout { continue }
+                fail ws_failure(e, host)
+            }
+        }
+        let .Some(event) = move got else { return emit(events, .Closed { code: 1006, reason: "The connection dropped without a goodbye" }) }
         match move event {
             .Opened { .. } => {}
             .Message(m) => match move m {

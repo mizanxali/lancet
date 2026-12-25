@@ -3,7 +3,8 @@ namespace gui
 
 pub fn panel_layer(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
     let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.42)) })
-    v.button_box("shade", "Close", .Fill, .Fill, shade, .Dismiss)
+    v.button_box("shade", "", .Fill, .Fill, shade, .Dismiss)
+    v.describe(0, "Close")
     let (w, h): (f32, ui.Sizing) = match s.panel {
         .Palette => (540.0, .Hug)
         .Environments => (760.0, .Fixed(std.num.min(s.h - 90.0, 520.0f32)))
@@ -45,7 +46,7 @@ priv fn title_bar(mut v: ui.View<gui.Msg>, title: str, k: gui.Look) {
 }
 
 priv fn palette_panel(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
-    let st = v.style(ui.Style { color: .Some(k.p.text), pad: ui.Insets.xy(16.0, 11.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    let st = v.style(ui.Style { color: .Some(if s.entry.is_empty() { k.p.faint } else { k.p.text }), caret_ink: .Some(k.p.accent), pad: ui.Insets.xy(16.0, 11.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
     v.field("entry", "Search requests and commands", s.entry, ui.FieldSpec { h: .Fixed(44.0), font: .Some(ui.Font.sized(15.0, ui.FACE_REGULAR)), style: st }, { move x => .PaletteText(move x) })
     v.on_key(.Down, ui.Mods {}, .PaletteMove(false))
     v.on_key(.Up, ui.Mods {}, .PaletteMove(true))

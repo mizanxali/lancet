@@ -1,0 +1,192 @@
+/// The window without a window: real layout, real key and pointer routing, a pretend network.
+namespace gui
+
+layer Offline: net.Engine {
+    fn send(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource) -> net.Exchange { net.Exchange {} }
+    fn listen(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>) {}
+    fn converse(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>) {}
+}
+
+bundle Desk = {
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, Offline,
+    ui.desktop.CredentialHost.Memory, ui.desktop.Host.Memory, ui.WindowHost
+}
+
+priv fn fresh() -> gui.State needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let s = gui.State { database: "/lancet.db", workspace: store.prepare()? }
+    gui.load(mut s)?
+    gui.restore(mut s)?
+    s
+}
+
+priv fn redraw(mut w: ui.Scene<gui.Msg>, s: gui.State) {
+    w.invalidate()
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { state, mut v => gui.draw(state, mut v) })
+}
+
+/// The state, and the messages one input caused.
+struct Held { state: gui.State, heard: Vec<gui.Msg> }
+
+/// Feeds one input through the scene, then applies what it asked for.
+priv fn put(mut w: ui.Scene<gui.Msg>, mut s: gui.State, input: ui.Input)
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let held = Held { state: s.clone(), heard: [] }
+    w.input_with(mut held, input, { h, mut v => gui.draw(h.state, mut v) }, { mut h, move msg, move cmds => { h.heard.push(move msg); move cmds } })
+    let queue = held.heard.clone()
+    let at: u64 = 0
+    while at < queue.len() {
+        let cmds: ui.Cmds<gui.Msg> = ui.Cmds.new()
+        gui.update(mut s, queue[at].clone(), mut cmds)
+        while move cmds.pop() is .Some(effect) { if move effect is .Send(next) { queue.push(move next) } }
+        at += 1
+    }
+    redraw(mut w, s)
+}
+
+priv fn scene(s: gui.State) -> ui.Scene<gui.Msg> {
+    let w = ui.Scene.open<gui.Msg>(4096, s.w, s.h)
+    w.prefer(.Instant)
+    redraw(mut w, s)
+    w
+}
+
+test "typing an address and pressing return sends the request" {
+    provide { Desk } {
+        let s = fresh()?
+        let w = scene(s)
+        put(mut w, mut s, .Focus(gui.url_id()))
+        put(mut w, mut s, .Commit { text: "localhost:80/a" })
+        assert s.tabs[0].request.url == "localhost:80/a"
+        put(mut w, mut s, .Key { key: .Enter })
+        assert s.jobs.len() == 1 && s.tabs[0].ticket is .Some(_)
+        assert store.request(s.tabs[0].request_id)? is .Some(e) && e.request.url == "localhost:80/a"
+        // Pressing it again while waiting stops the send.
+        put(mut w, mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert s.stops.len() == 1
+    }
+}
+
+test "clicking into the body and typing edits it, and shortcuts still get through" {
+    provide { Desk } {
+        let s = fresh()?
+        gui.update(mut s, .SetBodyKind { at: 1 }, mut ui.Cmds.new())
+        gui.update(mut s, .SetSection(.Body), mut ui.Cmds.new())
+        let w = scene(s)
+        let x = SIDEBAR + 80.0
+        let y = TABS_H + URL_H + BAR_H * 2.0 + 10.0
+        put(mut w, mut s, .Down { x, y })
+        put(mut w, mut s, .Up { x, y })
+        assert s.tabs[0].body.focused
+        for t in ["{", "}"] { put(mut w, mut s, .Commit { text: t.clone() }) }
+        put(mut w, mut s, .Key { key: .Left })
+        put(mut w, mut s, .Key { key: .Enter })
+        put(mut w, mut s, .Commit { text: "x" })
+        assert s.tabs[0].request.body.text == "{\n  x\n}"
+        put(mut w, mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        assert s.tabs[0].request.body.text == "{\n  \n}"
+        put(mut w, mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+        assert s.panel == .Palette
+        assert s.tabs[0].request.method == "POST"
+    }
+}
+
+test "the palette opens a request by a few letters" {
+    provide { Desk } {
+        let s = fresh()?
+        let _ = store.add_request(s.workspace, .None, core.Request { name: "List invoices", url: "a.test" })?
+        gui.load(mut s)?
+        let w = scene(s)
+        put(mut w, mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+        put(mut w, mut s, .Focus(gui.palette_id()))
+        put(mut w, mut s, .Commit { text: "linv" })
+        assert gui.palette(s)[0].label == "List invoices"
+        put(mut w, mut s, .Key { key: .Enter })
+        assert s.panel == .None && s.tabs[s.active].request.name == "List invoices"
+    }
+}
+
+test "a new row appears in a table when the blank one is filled" {
+    provide { Desk } {
+        let s = fresh()?
+        let w = scene(s)
+        let table = gui.pane_id("request").child("params").child("params-rows")
+        put(mut w, mut s, .Focus(table.index(0).child("name")))
+        put(mut w, mut s, .Commit { text: "page" })
+        put(mut w, mut s, .Focus(table.index(0).child("value")))
+        put(mut w, mut s, .Commit { text: "2" })
+        assert s.tabs[0].request.params == [core.Pair.of("page", "2")]
+        put(mut w, mut s, .Activate(table.index(0).child("check")))
+        assert !s.tabs[0].request.params[0].enabled
+        put(mut w, mut s, .Activate(table.index(0).child("remove")))
+        assert s.tabs[0].request.params.is_empty()
+    }
+}
+
+test "pasting a curl command into the address bar fills in the request" {
+    provide { Desk } {
+        let s = fresh()?
+        gui.update(mut s, .SetSlot { slot: .Url, text: "curl -X PUT 'https://a.test/x' \\   -H 'A: b' -d '{\"n\":1}' -H 'Content-Type: application/json'" }, mut ui.Cmds.new())
+        let r = s.tabs[0].request
+        assert s.tabs.len() == 1 && r.method == "PUT" && r.url == "https://a.test/x" && r.headers == [core.Pair.of("A", "b")]
+        assert s.tabs[0].body.text == "{\"n\":1}" && r.body.kind == .Json
+    }
+}
+
+test "a secret typed in the environment panel goes to the Keychain only" {
+    provide { Desk } {
+        let s = fresh()?
+        for m in [gui.Msg.Show(.Environments), .NewEnvironment, .NewVariable] { gui.update(mut s, m.clone(), mut ui.Cmds.new()) }
+        let id = s.variables[0].id
+        for e in [gui.PairEdit.Name("token"), .Kind, .Value("hunter2")] { gui.update(mut s, .Variable { id, edit: e.clone() }, mut ui.Cmds.new()) }
+        let v = store.variables(s.workspace)?[0].clone()
+        assert v.secret && v.value == "" && v.name == "token"
+        assert app.secret_value(v) == .Some("hunter2")
+        gui.update(mut s, .Delete(.Environment(s.environments[0].id)), mut ui.Cmds.new())
+        assert app.secret_value(v) is .None && s.variables.is_empty() && s.environment is .None
+    }
+}
+
+test "formatting keeps templates, quoted or not" {
+    let text = r#"{"a":{{id}},"b":"{{response("Login","$.t")}}","c":[1]}"#
+    assert gui.format_json(text) == .Ok("{\n  \"a\": {{id}},\n  \"b\": \"{{response(\"Login\",\"$$.t\")}}\",\n  \"c\": [\n    1\n  ]\n}")
+    assert gui.format_json("{oops}") is .Err(_)
+}
+
+test "closing a blank request forgets it, a filled one stays" {
+    provide { Desk } {
+        let s = fresh()?
+        gui.update(mut s, .SetSlot { slot: .Url, text: "a.test" }, mut ui.Cmds.new())
+        gui.update(mut s, .NewRequest(.None), mut ui.Cmds.new())
+        assert s.tabs.len() == 2 && s.entries.len() == 2
+        gui.update(mut s, .CloseActive, mut ui.Cmds.new())
+        gui.update(mut s, .CloseActive, mut ui.Cmds.new())
+        assert s.tabs.is_empty() && s.entries.len() == 1 && s.entries[0].request.url == "a.test"
+        let w = scene(s)
+        assert w.slab.v.node_count() > 10
+    }
+}
+
+test "every panel, protocol and section draws at every size" {
+    provide { Desk } {
+        let s = fresh()?
+        gui.update(mut s, .NewFolder(.None), mut ui.Cmds.new())
+        gui.update(mut s, .Dismiss, mut ui.Cmds.new())
+        let sections: [gui.Section; 6] = [.Params, .Headers, .Body, .Auth, .Vars, .Options]
+        for size in [(720.0f32, 460.0f32), (1180.0f32, 760.0f32)] {
+            gui.update(mut s, .Resized(ui.WindowInfo { w: size.0, h: size.1 }), mut ui.Cmds.new())
+            for p in 0..core.PROTOCOLS.len() {
+                gui.update(mut s, .PickProtocol(p), mut ui.Cmds.new())
+                for x in sections { gui.update(mut s, .SetSection(x), mut ui.Cmds.new()); let _ = scene(s) }
+            }
+            for k in 0..core.BODY_KINDS.len() { gui.update(mut s, .PickProtocol(0), mut ui.Cmds.new()); gui.update(mut s, .SetSection(.Body), mut ui.Cmds.new()); gui.update(mut s, .SetBodyKind(k), mut ui.Cmds.new()); let _ = scene(s) }
+            for m in [gui.Menu.Method, .Protocol, .Environment, .More, .Workspace] { s.menu = .Some(m); let _ = scene(s) }
+            s.menu = .None
+            for p in [gui.Panel.Palette, .Environments, .Cookies, .Settings, .Folder(1), .Preview { text: "", problems: [] }, .Confirm { what: "x", victim: .Folder(1) }, .NewWorkspace] {
+                gui.update(mut s, .Show(p.clone()), mut ui.Cmds.new())
+                let w = scene(s)
+                assert w.slab.v.node_count() > 20
+                gui.update(mut s, .Dismiss, mut ui.Cmds.new())
+            }
+        }
+    }
+}

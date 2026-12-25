@@ -1,0 +1,56 @@
+/// Past exchanges. Bodies sit in their own table so lists stay quick.
+namespace store
+
+/// One line of history.
+@derive(sql.Row, Eq, Show)
+pub struct Past {
+    pub id: i64
+    pub request_id: Option<i64>
+    /// Nanoseconds since 1970.
+    pub at: i64
+    pub protocol: str
+    pub method: str
+    pub url: str
+    pub status: i64
+    pub elapsed: i64
+    pub size: i64
+    pub failure: str
+}
+
+/// Responses kept per request before the oldest go.
+pub const KEEP: i64 = 50
+
+/// Saves an exchange and trims what falls outside `KEEP`. `detail` is the caller's own JSON.
+pub fn add_past(workspace: i64, p: store.Past, detail: str, body: Vec<u8>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let id = tx.scalar<i64>(sql"INSERT INTO exchange(workspace_id, request_id, at, protocol, method, url, status, elapsed, size, failure, detail) VALUES($workspace, ${p.request_id}, ${p.at}, ${p.protocol}, ${p.method}, ${p.url}, ${p.status}, ${p.elapsed}, ${p.size}, ${p.failure}, $detail) RETURNING id")?
+        let _ = tx.exec(sql"INSERT INTO body(exchange_id, data) VALUES($id, $body)")?
+        if p.request_id is .Some(request) {
+            let _ = tx.exec(sql"DELETE FROM exchange WHERE request_id = $request AND id <= (SELECT id FROM exchange WHERE request_id = $request ORDER BY id DESC LIMIT 1 OFFSET $KEEP)")?
+        }
+        id
+    }?
+}
+
+const COLUMNS: str = "id, request_id, at, protocol, method, url, status, elapsed, size, failure"
+
+pub fn past_of_request(request: i64) -> Vec<store.Past> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNS)} FROM exchange WHERE request_id = $request ORDER BY id DESC".query_as<store.Past>()?
+}
+
+pub fn past(workspace: i64, most: i64) -> Vec<store.Past> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(COLUMNS)} FROM exchange WHERE workspace_id = $workspace ORDER BY id DESC LIMIT $most".query_as<store.Past>()?
+}
+
+@derive(sql.Row)
+struct DetailRow { detail: str, data: Vec<u8> }
+
+/// The saved JSON and body of one exchange.
+pub fn past_detail(id: i64) -> Option<(str, Vec<u8>)> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT e.detail AS detail, b.data AS data FROM exchange e JOIN body b ON b.exchange_id = e.id WHERE e.id = $id".query_opt<DetailRow>()?
+    if row is .Some(r) { .Some((r.detail.clone(), r.data.clone())) } else { .None }
+}
+
+pub fn clear_past(workspace: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM exchange WHERE workspace_id = $workspace".exec()?
+}

@@ -1,0 +1,124 @@
+/// Workspaces, folders and requests.
+namespace store
+
+@derive(sql.Row, Eq, Show)
+pub struct Workspace { pub id: i64, pub name: str }
+
+pub fn workspaces() -> Vec<store.Workspace> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name FROM workspace ORDER BY sort, id".query_as<store.Workspace>()?
+}
+
+pub fn add_workspace(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    // A subquery inside INSERT ... RETURNING fails as Busy in bsqlite 0.0.23.
+    let sort = sql"SELECT coalesce(max(sort), 0) + 1 FROM workspace".scalar<i64>()?
+    sql"INSERT INTO workspace(name, sort) VALUES($name, $sort) RETURNING id".returning_one<Id>()?.id
+}
+
+pub fn rename_workspace(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE workspace SET name = $name WHERE id = $id".exec()?
+}
+
+pub fn delete_workspace(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM workspace WHERE id = $id".exec()?
+}
+
+@derive(sql.Row)
+struct Id { id: i64 }
+
+/// What a folder gives every request inside it.
+@derive(std.Json, Eq, Show)
+pub struct Shared {
+    pub headers: Vec<core.Pair> = []
+    pub auth: core.Auth = core.Auth {}
+    pub vars: Vec<core.Pair> = []
+}
+
+@derive(Eq, Show)
+pub struct Folder {
+    pub id: i64
+    pub parent_id: Option<i64>
+    pub name: str
+    pub sort: i64
+    pub shared: store.Shared
+}
+
+/// A request as the sidebar shows it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: i64
+    pub folder_id: Option<i64>
+    pub sort: i64
+    pub request: core.Request
+}
+
+@derive(sql.Row)
+struct FolderRow { id: i64, parent_id: Option<i64>, name: str, sort: i64, shared: str }
+
+@derive(sql.Row)
+struct RequestRow { id: i64, folder_id: Option<i64>, name: str, sort: i64, spec: str }
+
+pub fn folders(workspace: i64) -> Vec<store.Folder> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, parent_id, name, sort, shared FROM folder WHERE workspace_id = $workspace ORDER BY sort, id".query_as<FolderRow>()?
+    [store.Folder {
+        id: r.id, parent_id: r.parent_id, name: r.name.clone(), sort: r.sort
+        shared: std.json.decode<store.Shared>(r.shared) ?? store.Shared {}
+    } for r in rows]
+}
+
+pub fn add_folder(workspace: i64, parent: Option<i64>, name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO folder(workspace_id, parent_id, name, sort) VALUES($workspace, $parent, $name, ${next_sort(workspace)?}) RETURNING id".returning_one<Id>()?.id
+}
+
+pub fn save_folder(f: store.Folder) needs { sql.Db } fails { sql.Error } {
+    let shared = std.json.encode(f.shared)
+    let _ = sql"UPDATE folder SET name = ${f.name}, parent_id = ${f.parent_id}, sort = ${f.sort}, shared = $shared WHERE id = ${f.id}".exec()?
+}
+
+/// Deletes the folder with everything in it.
+pub fn delete_folder(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM folder WHERE id = $id".exec()?
+}
+
+/// Folders and requests share one order, so they can be mixed.
+priv fn next_sort(workspace: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let a = sql"SELECT coalesce(max(sort), 0) FROM folder WHERE workspace_id = $workspace".scalar<i64>()?
+    let b = sql"SELECT coalesce(max(sort), 0) FROM request WHERE workspace_id = $workspace".scalar<i64>()?
+    std.num.max(a, b) + 1
+}
+
+pub fn requests(workspace: i64) -> Vec<store.Entry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, folder_id, name, sort, spec FROM request WHERE workspace_id = $workspace ORDER BY sort, id".query_as<RequestRow>()?
+    [entry_of(r) for r in rows]
+}
+
+pub fn request(id: i64) -> Option<store.Entry> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, folder_id, name, sort, spec FROM request WHERE id = $id".query_opt<RequestRow>()?
+    if row is .Some(r) { .Some(entry_of(r)) } else { .None }
+}
+
+priv fn entry_of(r: RequestRow) -> store.Entry {
+    // A spec that can't be read (from a newer version, say) still shows up under its name.
+    let request = std.json.decode<core.Request>(r.spec) ?? core.Request {}
+    request.name = r.name.clone()
+    store.Entry { id: r.id, folder_id: r.folder_id, sort: r.sort, request: move request }
+}
+
+pub fn add_request(workspace: i64, folder: Option<i64>, r: core.Request) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let spec = std.json.encode(r)
+    let now = std.sys.Clock.wall().ns
+    sql"INSERT INTO request(workspace_id, folder_id, name, sort, spec, updated_at) VALUES($workspace, $folder, ${r.name}, ${next_sort(workspace)?}, $spec, $now) RETURNING id".returning_one<Id>()?.id
+}
+
+pub fn save_request(id: i64, r: core.Request) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let spec = std.json.encode(r)
+    let now = std.sys.Clock.wall().ns
+    let _ = sql"UPDATE request SET name = ${r.name}, spec = $spec, updated_at = $now WHERE id = $id".exec()?
+}
+
+pub fn move_request(id: i64, folder: Option<i64>, sort: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE request SET folder_id = $folder, sort = $sort WHERE id = $id".exec()?
+}
+
+pub fn delete_request(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM request WHERE id = $id".exec()?
+}

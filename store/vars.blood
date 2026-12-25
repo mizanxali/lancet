@@ -1,0 +1,87 @@
+/// Environments, variables and cookies.
+namespace store
+
+@derive(sql.Row, Eq, Show)
+pub struct Environment { pub id: i64, pub name: str }
+
+/// A variable of an environment, or of the whole workspace. A secret's value isn't here: it is
+/// in the Keychain under `Variable.account`.
+@derive(sql.Row, Eq, Show)
+pub struct Variable {
+    pub id: i64
+    pub environment_id: Option<i64>
+    pub name: str
+    pub value: str
+    pub secret: bool
+    pub enabled: bool
+}
+
+/// The Keychain account that holds a secret variable's value.
+pub fn Variable.account(v: store.Variable) -> str { "variable-${v.id}" }
+
+@derive(sql.Row)
+struct VarId { id: i64 }
+
+pub fn environments(workspace: i64) -> Vec<store.Environment> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name FROM environment WHERE workspace_id = $workspace ORDER BY sort, id".query_as<store.Environment>()?
+}
+
+pub fn add_environment(workspace: i64, name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO environment(workspace_id, name) VALUES($workspace, $name) RETURNING id".returning_one<VarId>()?.id
+}
+
+pub fn rename_environment(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE environment SET name = $name WHERE id = $id".exec()?
+}
+
+pub fn delete_environment(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM environment WHERE id = $id".exec()?
+}
+
+pub fn variables(workspace: i64) -> Vec<store.Variable> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, environment_id, name, value, secret, enabled FROM variable WHERE workspace_id = $workspace ORDER BY id".query_as<store.Variable>()?
+}
+
+pub fn add_variable(workspace: i64, environment: Option<i64>, name: str, value: str, secret: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    let shown = if secret { "" } else { value }
+    sql"INSERT INTO variable(workspace_id, environment_id, name, value, secret) VALUES($workspace, $environment, $name, $shown, $secret) RETURNING id".returning_one<VarId>()?.id
+}
+
+/// Saves everything but a secret's value, which is dropped even if it was passed in.
+pub fn save_variable(v: store.Variable) needs { sql.Db } fails { sql.Error } {
+    let shown = if v.secret { "" } else { v.value }
+    let _ = sql"UPDATE variable SET name = ${v.name}, value = $shown, secret = ${v.secret}, enabled = ${v.enabled} WHERE id = ${v.id}".exec()?
+}
+
+pub fn delete_variable(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM variable WHERE id = $id".exec()?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Cookie {
+    pub id: i64
+    pub host: str
+    pub path: str
+    pub secure: bool
+    pub name: str
+    /// The whole `Set-Cookie` line.
+    pub line: str
+    pub at: i64
+}
+
+pub fn cookies(workspace: i64) -> Vec<store.Cookie> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, host, path, secure, name, line, at FROM cookie WHERE workspace_id = $workspace ORDER BY host, name".query_as<store.Cookie>()?
+}
+
+/// Keeps the newest line for each cookie name on a host.
+pub fn save_cookie(workspace: i64, c: store.Cookie) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO cookie(workspace_id, host, path, secure, name, line, at) VALUES($workspace, ${c.host}, ${c.path}, ${c.secure}, ${c.name}, ${c.line}, ${c.at}) ON CONFLICT(workspace_id, host, name) DO UPDATE SET path = excluded.path, secure = excluded.secure, line = excluded.line, at = excluded.at".exec()?
+}
+
+pub fn delete_cookie(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM cookie WHERE id = $id".exec()?
+}
+
+pub fn clear_cookies(workspace: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM cookie WHERE workspace_id = $workspace".exec()?
+}

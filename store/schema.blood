@@ -1,0 +1,95 @@
+/// The database: its tables, and opening one safely.
+namespace store
+
+/// Add new versions at the end and never edit an applied one.
+pub const MIGRATIONS: [sql.Migration; 1] = [
+    sql.Migration { version: 1, name: "first", up: """
+        CREATE TABLE workspace(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE folder(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            parent_id INTEGER REFERENCES folder(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            sort INTEGER NOT NULL DEFAULT 0,
+            shared TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX folder_workspace ON folder(workspace_id);
+        CREATE TABLE request(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            folder_id INTEGER REFERENCES folder(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            sort INTEGER NOT NULL DEFAULT 0,
+            spec TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX request_workspace ON request(workspace_id);
+        CREATE TABLE environment(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            sort INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE variable(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            environment_id INTEGER REFERENCES environment(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            value TEXT NOT NULL,
+            secret INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            sort INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX variable_workspace ON variable(workspace_id);
+        CREATE TABLE exchange(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            request_id INTEGER REFERENCES request(id) ON DELETE CASCADE,
+            at INTEGER NOT NULL,
+            protocol TEXT NOT NULL,
+            method TEXT NOT NULL,
+            url TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            elapsed INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            failure TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL
+        );
+        CREATE INDEX exchange_request ON exchange(request_id, id);
+        CREATE INDEX exchange_workspace ON exchange(workspace_id, id);
+        CREATE TABLE body(exchange_id INTEGER PRIMARY KEY REFERENCES exchange(id) ON DELETE CASCADE, data BLOB NOT NULL);
+        CREATE TABLE cookie(
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            host TEXT NOT NULL,
+            path TEXT NOT NULL,
+            secure INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            line TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            UNIQUE(workspace_id, host, name)
+        );
+        CREATE TABLE setting(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """ },
+]
+
+/// Brings the database up to date and makes sure there is a workspace. Returns its id.
+pub fn prepare() -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(store.MIGRATIONS)?
+    if sql"SELECT id FROM workspace ORDER BY sort, id LIMIT 1".scalar_opt<i64>()? is .Some(id) { return id }
+    store.add_workspace("Personal")?
+}
+
+/// Whether opening this database will change its tables. False for a new one.
+pub fn needs_migration() -> bool needs { sql.Db } {
+    let applied = sql"SELECT max(version) FROM schema_migrations".scalar_opt<i64>() ?? return false
+    applied is .Some(v) && v < store.MIGRATIONS[store.MIGRATIONS.len() - 1].version
+}
+
+pub fn setting(name: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM setting WHERE name = $name".scalar_opt<str>()?
+}
+
+pub fn set_setting(name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO setting(name, value) VALUES($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+}

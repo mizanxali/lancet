@@ -1,8 +1,8 @@
 # Lancet
 
-A local API client in the spirit of Hoppscotch and Yaak: a native macOS app and a
-command, written in [Blood](https://github.com/anomalyco/blood). No account, no
-cloud, no telemetry. Everything is in one SQLite file on your Mac.
+A local API client for macOS: a native app and a command that share the same
+requests, written in [Blood](https://github.com/anomalyco/blood). No account, no cloud,
+no telemetry. Everything is in one SQLite file on your Mac.
 
 ![Lancet showing a GitHub API request and its JSON response](docs/screenshot.png)
 

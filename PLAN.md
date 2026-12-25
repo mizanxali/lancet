@@ -3,7 +3,7 @@
 > **Status, 2026-12-25:** the first version (0.1.0) is built. [What changed](#what-changed-while-building)
 > lists where it differs from this plan.
 
-A local API client in the spirit of Hoppscotch and Yaak, written in Blood.
+A local API client for macOS, written in Blood.
 No account, no cloud, no telemetry.
 
 ## Decisions

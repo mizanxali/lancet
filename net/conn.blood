@@ -1,0 +1,200 @@
+/// One connection to a server, plain or TLS, with deadlines and cancellation.
+namespace net
+
+/// How long a wait lasts before looking at the cancel flag again.
+const SLICE_NS: u64 = 40_000_000
+
+/// When to give up, and who may ask to stop early.
+pub struct Limits {
+    pub deadline: u64
+    /// The timeout as the user set it, for messages.
+    pub timeout_ms: u64
+}
+
+pub linear struct Conn {
+    priv fd: Option<std.os.Fd>
+    priv tls: Option<http.TlsStream>
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    pub address: str
+}
+
+priv fn still_going(limits: net.Limits, cancel: std.tasks.CancelSource, doing: str) needs { std.sys.Clock } fails { net.Failure } {
+    if cancel.is_cancelled() || std.tasks.scope_cancelled() { fail net.fault(.Cancelled, "Cancelled") }
+    if std.sys.Clock.now() >= limits.deadline {
+        fail net.fault(.Timeout, "Timed out after ${limits.timeout_ms} ms while $doing")
+    }
+}
+
+/// The next moment to wake up: the deadline or the end of a slice.
+priv fn slice_end(limits: net.Limits) -> u64 needs { std.sys.Clock } {
+    std.num.min(limits.deadline, std.sys.Clock.now() + SLICE_NS)
+}
+
+priv fn io_failure(kind: std.sys.IoKind, host: str) -> net.Failure {
+    match kind {
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED { return net.fault(.Refused, "$host refused the connection. Is the server running?") }
+            if code == std.os.ECONNRESET { return net.fault(.Closed, "$host reset the connection") }
+            net.fault(.Unreachable, "Can't reach $host (${std.text.show(kind)})")
+        }
+        .TimedOut => net.fault(.Timeout, "$host didn't answer in time")
+        .BrokenPipe | .UnexpectedEof => net.fault(.Closed, "$host closed the connection")
+        _ => net.fault(.Unreachable, "Can't reach $host (${std.text.show(kind)})")
+    }
+}
+
+/// Finds a host's addresses.
+pub fn resolve_host(host: str) -> Vec<str> needs { std.sys.Dns } fails { net.Failure } {
+    if http.parse_ip(host) is .Some(_) { return [host.clone()] }
+    let found = try { std.sys.Dns.resolve(host)? } catch {
+        std.sys.DnsError.NotFound { .. } => fail net.fault(.Dns, "There is no address for $host. Check the spelling and your connection.")
+        std.sys.DnsError.InvalidHost { .. } => fail net.fault(.BadRequest, "\"$host\" isn't a valid host name")
+        e => fail net.fault(.Dns, "Looking up $host failed ($e)")
+    }
+    if found.is_empty() { fail net.fault(.Dns, "There is no address for $host") }
+    found
+}
+
+/// Connects to the first address that answers.
+pub fn dial(addresses: Vec<str>, port: u16, host: str, limits: net.Limits, cancel: std.tasks.CancelSource) -> net.Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let last = net.fault(.Unreachable, "Can't reach $host")
+    for i in 0..addresses.len() {
+        still_going(limits, cancel, "connecting to $host")?
+        // An address that never answers shouldn't use up the time the next one needs.
+        let share = net.Limits { deadline: limits.deadline, timeout_ms: limits.timeout_ms }
+        if i + 1 < addresses.len() { share.deadline = std.num.min(limits.deadline, std.sys.Clock.now() + 3_000_000_000) }
+        try { return dial_one(addresses[i], port, host, share, cancel)? } catch {
+            e => {
+                if e.kind == .Cancelled { fail e }
+                last = move e
+            }
+        }
+    }
+    fail last
+}
+
+priv fn dial_one(address: str, port: u16, host: str, limits: net.Limits, cancel: std.tasks.CancelSource) -> net.Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let target = std.sys.SocketAddr.parse_ip(address, port) ?? fail net.fault(.Dns, "$host has an unreadable address: $address")
+    let started = try { std.sys.Net.connect_start(target)? } catch { e => fail io_failure(e.kind, host) }
+    let (fd, waiting) = match move started {
+        .Connected(fd) => (fd, false)
+        .InProgress(fd) => (fd, true)
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() ?? fail net.fault(.Unreachable, "Can't watch the connection to $host")
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    let both = std.sys.Interest.of(.Readable).with(.Writable)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, both)?
+        while waiting {
+            still_going(limits, cancel, "connecting to $host")?
+            waiting = !(http.poll.wait_until(mut poller, mut events, .Some(slice_end(limits)))? is .Ready)
+        }
+        std.sys.Net.connect_finish(fd)?
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, host)
+        _ => ?
+    }
+    net.Conn { fd: .Some(move fd), tls: .None, poller: move poller, events: move events, address: "$address port $port" }
+}
+
+/// Starts TLS on a fresh connection. Consumes the connection if that fails.
+pub fn Conn.secure(move c: net.Conn, host: str, limits: net.Limits, cancel: std.tasks.CancelSource) -> net.Conn
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let net.Conn { fd, tls, poller, events, address } = move c
+    // The TLS layer watches the socket itself.
+    std.sys.Poll.close(mut poller) ?? ()
+    if move tls is .Some(old) { http.Tls.close(move old) }
+    let .Some(plain) = move fd else { fail net.fault(.Tls, "TLS was already started") }
+    let raw = std.os.into_raw(move plain)
+    let config = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: limits.timeout_ms }
+    let stream = try { http.Tls.connect_start(raw.to_u64(), config)? } catch {
+        e => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail client_failure(e, host)
+        }
+    }
+    errdefer http.Tls.close(move stream)
+    loop {
+        still_going(limits, cancel, "agreeing on TLS with $host")?
+        let step = try { http.Tls.handshake_within(stream, .Some(SLICE_NS))? } catch { e => fail client_failure(e, host) }
+        if step is .Some(_) { break }
+    }
+    net.Conn { fd: .None, tls: .Some(move stream), poller: move poller, events: move events, address: move address }
+}
+
+/// Explains a failure from the TLS layer.
+pub fn client_failure(e: http.ClientError, host: str) -> net.Failure {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { kind: why, detail } => net.tls_failure(why, detail, host)
+            .Cancelled => net.fault(.Cancelled, "Cancelled")
+            .Timeout { .. } => net.fault(.Timeout, "$host didn't answer in time")
+            other => net.fault(.Closed, "The connection to $host failed (${std.text.show(other)})")
+        }
+        .Response { .. } => net.fault(.BadReply, "$host sent an unreadable reply")
+    }
+}
+
+pub fn Conn.write_all(mut c: net.Conn, bytes: std.bytes.Bytes, host: str, limits: net.Limits, cancel: std.tasks.CancelSource)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        still_going(limits, cancel, "sending the request")?
+        if c.tls is .Some(stream) {
+            let sent = try { http.Tls.write_some_within(stream, bytes.view_range(at, bytes.len()), .Some(SLICE_NS))? } catch {
+                e => fail client_failure(e, host)
+            }
+            at += sent ?? 0
+        } else if c.fd is .Some(fd) {
+            try { at += std.sys.Net.send_from(fd, bytes, at)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { fail io_failure(kind, host) }
+                    // A full send buffer: give the peer a moment instead of tracking writability.
+                    let _ = http.poll.wait_until(mut c.poller, mut c.events, .Some(std.sys.Clock.now() + 2_000_000)) ?? .TimedOut
+                }
+            }
+        }
+    }
+    if c.tls is .Some(stream) {
+        loop {
+            still_going(limits, cancel, "sending the request")?
+            let flushed = try { http.Tls.write_some_within(stream, [], .Some(SLICE_NS))? } catch { e => fail client_failure(e, host) }
+            if flushed is .Some(_) { break }
+        }
+    }
+}
+
+/// Waits for bytes. An empty answer means the server finished.
+pub fn Conn.read(mut c: net.Conn, host: str, limits: net.Limits, cancel: std.tasks.CancelSource) -> Vec<u8>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    loop {
+        still_going(limits, cancel, "waiting for $host")?
+        if c.tls is .Some(stream) {
+            let got = try { http.Tls.read_within(stream, 65_536, .Some(SLICE_NS))? } catch { e => fail client_failure(e, host) }
+            if move got is .Some(bytes) { return bytes }
+        } else if c.fd is .Some(fd) {
+            let buffer = std.bytes.Bytes.with_capacity(65_536)
+            try {
+                let _ = std.sys.Net.recv_upto(fd, mut buffer, 65_536)?
+                return std.bytes.Bytes.into_vec(move buffer)
+            } catch {
+                std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { fail io_failure(kind, host) } }
+            }
+            let _ = http.poll.wait_until(mut c.poller, mut c.events, .Some(slice_end(limits))) ?? .TimedOut
+        }
+    }
+}
+
+pub fn Conn.close(move c: net.Conn) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let net.Conn { fd, tls, poller, events: _, address: _ } = move c
+    std.sys.Poll.close(mut poller) ?? ()
+    if move fd is .Some(plain) { std.sys.Net.close_quiet(move plain) }
+    if move tls is .Some(stream) { http.Tls.close(move stream) }
+}

@@ -1,0 +1,177 @@
+/// The live engine against a scripted server on this machine.
+namespace net
+
+/// Answers one connection per script, in order. Pieces go out separately; `~250` waits 250 ms.
+priv fn play(listener: std.os.Fd, scripts: Vec<Vec<str>>, seen: std.sync.Channel<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for script in scripts {
+        let fd = std.sys.Net.accept(listener) ?? return
+        let rx = std.bytes.Bytes.with_capacity(65_536)
+        let _ = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+        let _ = seen.send(rx.to_str() ?? "")
+        for piece in script {
+            if piece.starts_with("~") { pause((std.num.parse_u64(piece[1..]) ?? 0) * 1_000_000) } else {
+                std.sys.Net.send(fd, std.bytes.of_str(piece)) ?? ()
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn request(method: str, url: str) -> core.Outgoing {
+    core.Outgoing { protocol: .Http, method: method.clone(), url: url.clone(), headers: [], payload: .Empty, options: core.Options { timeout_ms: 3_000 } }
+}
+
+priv fn send_to(scripts: Vec<Vec<str>>, path: str, options: net.SendOptions, tweak: (mut core.Outgoing) -> ()) -> (net.Exchange, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, net.Engine } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let o = request("GET", "http://127.0.0.1:$port$path")
+    tweak(mut o)
+    let x = scope {
+        let server = fork { play(listener, scripts, seen) }
+        let got = net.Engine.send(o, [], options, cancel)
+        server.cancel()
+        got
+    }
+    (x, seen.into_vec())
+}
+
+priv bundle Real = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, net.Engine.Live }
+
+test "a plain reply comes back whole, with timings" {
+    provide { Real } {
+        let (x, seen) = send_to([["HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhe", "llo"]], "/a?b=1", net.SendOptions {}, { _ => () })?
+        assert x.failure is .None
+        assert x.status() == 200 && x.body == std.bytes.of_str("hello") && x.wire_len == 5
+        assert x.hops[0].timings.wait > 0 && x.hops[0].timings.tls == 0
+        assert x.hops[0].address.starts_with("127.0.0.1")
+        assert seen[0].starts_with("GET /a?b=1 HTTP/1.1\r\nHost: 127.0.0.1:")
+    }
+}
+
+test "redirects are followed, each one recorded, and cookies set on the way are sent" {
+    provide { Real } {
+        let (x, seen) = send_to([
+            ["HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: s=1; Path=/\r\nContent-Length: 0\r\n\r\n"],
+            ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"],
+        ], "/first", net.SendOptions {}, { _ => () })?
+        assert x.failure is .None
+        assert x.hops.len() == 2 && x.hops[0].status == 302 && x.status() == 200
+        assert x.body == std.bytes.of_str("abc")
+        assert seen[1].starts_with("GET /next ") && seen[1].contains("Cookie: s=1\r\n")
+        assert x.cookies.len() == 1
+    }
+}
+
+test "redirects can be left alone" {
+    provide { Real } {
+        let (x, _) = send_to([["HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"]], "/", net.SendOptions {}, { mut o => o.options.follow_redirects = false })?
+        assert x.hops.len() == 1 && x.status() == 302
+    }
+}
+
+test "a reply cut short keeps what arrived and says so" {
+    provide { Real } {
+        let (x, _) = send_to([["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"]], "/", net.SendOptions {}, { _ => () })?
+        assert x.body == std.bytes.of_str("half")
+        assert x.failure is .Some(f) && f.kind == .Closed && f.message.contains("6 bytes")
+    }
+}
+
+test "a long body stops at the limit" {
+    provide { Real } {
+        let (x, _) = send_to([["HTTP/1.1 200 OK\r\n\r\n0123456789"]], "/", net.SendOptions { max_body: 4 }, { _ => () })?
+        assert x.truncated && x.body == std.bytes.of_str("0123") && x.failure is .None
+    }
+}
+
+test "a slow server hits the timeout" {
+    provide { Real } {
+        let (x, _) = send_to([["~600"]], "/", net.SendOptions {}, { mut o => o.options.timeout_ms = 150 })?
+        assert x.failure is .Some(f) && f.kind == .Timeout
+    }
+}
+
+priv fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "nothing listening is reported as refused" {
+    provide { Real } {
+        let port = unused_port()?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let x = net.Engine.send(request("GET", "http://127.0.0.1:$port/"), [], net.SendOptions {}, cancel)
+        assert x.failure is .Some(f) && f.kind == .Refused
+    }
+}
+
+test "cancelling from another thread stops a send quickly" {
+    provide { Real } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let started = std.sys.Clock.now()
+        let x = scope {
+            let stopper = fork {
+                pause(100_000_000)
+                cancel.cancel()
+            }
+            let got = net.Engine.send(request("GET", "http://127.0.0.1:$port/"), [], net.SendOptions {}, cancel)
+            stopper.join_ok()
+            got
+        }
+        assert x.failure is .Some(f) && f.kind == .Cancelled
+        assert std.sys.Clock.now() - started < 1_000_000_000
+    }
+}
+
+test "an event stream delivers events, reconnects with the last id and stops when told" {
+    provide { Real } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let got: std.sync.Channel<net.StreamEvent> = std.sync.Channel.unbounded()
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let o = request("GET", "http://127.0.0.1:$port/")
+        scope {
+            let server = fork {
+                play(listener, [
+                    ["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nretry: 20\nid: 7\nda", "ta: one\n\n"],
+                    ["HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: tick\ndata: two\n\n", "~5000"],
+                ], seen)
+            }
+            let client = fork {
+                let sink = got.sink()
+                net.Engine.listen(o, [], net.SendOptions {}, cancel, sink)
+                sink.release()
+            }
+            let messages: Vec<str> = []
+            while messages.len() < 2 {
+                let event = got.recv() ?? break
+                match event {
+                    .Message { event, id, text } => messages.push("$event/$id/$text")
+                    .Failed(f) => messages.push(f.message.clone())
+                    _ => {}
+                }
+            }
+            cancel.cancel()
+            client.join_ok()
+            server.cancel()
+            assert messages == ["message/7/one", "tick/7/two"] || messages == ["message/7/one", "tick//two"]
+        }
+        let heads = seen.into_vec()
+        assert heads.len() == 2 && heads[1].contains("Last-Event-ID: 7\r\n")
+        got.release()
+    }
+}

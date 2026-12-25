@@ -1,0 +1,249 @@
+/// The one place requests leave this Mac.
+namespace net
+
+/// Sends requests. `cancel` stops a send from another thread within a few milliseconds.
+pub shareable service net.Engine {
+    /// Sends `o` with `body`, following redirects if its options say so. Problems come back in
+    /// the exchange, next to whatever did arrive.
+    fn send(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource) -> net.Exchange;
+    /// Listens to a server-sent event stream until it is cancelled, reconnecting when it drops.
+    fn listen(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>);
+    /// Holds a WebSocket open, sending what arrives on `commands`, until either side closes it.
+    fn converse(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>);
+}
+
+pub layer net.Engine.Live: net.Engine needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    fn send(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource) -> net.Exchange {
+        // `http.Tls` can't be shared between workers, so each send gets its own.
+        provide { http.tls.Live } { send_following(o, body, options, cancel) }
+    }
+
+    fn listen(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>) {
+        provide { http.tls.Live } { listen_sse(o, body, options, cancel, events) }
+    }
+
+    fn converse(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>) {
+        converse_ws(o, options, cancel, commands, events)
+    }
+}
+
+pub const MAX_REDIRECTS: u64 = 10
+
+/// Limits for a request that starts now. A timeout of 0 means none.
+priv fn limits_from_now(timeout_ms: u64) -> net.Limits needs { std.sys.Clock } {
+    net.Limits {
+        deadline: if timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + timeout_ms * 1_000_000 }
+        timeout_ms
+    }
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn load_jar(lines: Vec<net.CookieLine>) -> http.CookieJar needs { std.sys.Random } fails { net.Failure } {
+    let jar = http.CookieJar.new() ?? fail net.fault(.BadRequest, "Can't prepare cookies")
+    for c in lines { let _ = jar.store_set_cookie(c.host, c.path, c.secure, c.line, c.at) }
+    jar
+}
+
+priv fn send_following(first: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource) -> net.Exchange
+    needs { http.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let x = net.Exchange {}
+    let limits = limits_from_now(first.options.timeout_ms)
+    try {
+        let jar = load_jar(options.cookies)?
+        let o = first.clone()
+        let payload = body.clone()
+        loop {
+            let live = open_exchange(o, payload, mut jar, limits, cancel, mut x)?
+            let next = if o.options.follow_redirects { net.redirect_target(live.head, o.url) } else { Option<str>.None }
+            if next is .Some(target) {
+                live.finish()
+                if x.hops.len() > MAX_REDIRECTS { fail net.fault(.TooManyRedirects, "Stopped after $MAX_REDIRECTS redirects") }
+                o = net.redirected(o, live_status(x), target)
+                if o.payload is .Empty { payload = [] }
+                continue
+            }
+            let failed = download(mut live, options.max_body, limits, cancel, mut x)
+            live.finish()
+            if failed is .Some(e) { fail e }
+            break
+        }
+    } catch { e => x.failure = .Some(e) }
+    x
+}
+
+priv fn live_status(x: net.Exchange) -> u16 { x.status() }
+
+/// Reads the whole body into `x`. What arrived before a failure is kept.
+priv fn download(mut live: net.Live, max: u64, limits: net.Limits, cancel: std.tasks.CancelSource, mut x: net.Exchange) -> Option<net.Failure>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let raw = std.bytes.Bytes.new()
+    let failed: Option<net.Failure> = .None
+    try {
+        while live.next_chunk(limits, cancel)? is .Some(chunk) {
+            x.wire_len += chunk.len()
+            if raw.len() + chunk.len() > max {
+                raw.push_bytes(chunk.view_of()[..max - raw.len()])
+                x.truncated = true
+                break
+            }
+            raw.push_bytes(chunk.view_of())
+        }
+    } catch { e => failed = .Some(e) }
+    let last = x.hops.len() - 1
+    x.hops[last].timings.download = std.sys.Clock.now() - started
+    let encoding = x.header("Content-Encoding")
+    if x.truncated || failed is .Some(_) {
+        x.body = std.bytes.Bytes.into_vec(move raw)
+        if !encoding.is_empty() { x.note = "Only part of this $encoding-compressed body arrived, so it is shown as sent." }
+        return failed
+    }
+    let plain = net.decompress(encoding, std.bytes.Bytes.into_vec(move raw), max)
+    x.body = plain.0.clone()
+    x.note = plain.1.clone()
+    .None
+}
+
+/// An open reply: the head is in, the body is still arriving.
+pub linear struct Live {
+    priv conn: net.Conn
+    pub head: net.ReplyHead
+    priv host: str
+    /// Body bytes that came in with the head.
+    priv rest: Vec<u8>
+    priv left: u64
+    priv chunks: net.Dechunker
+    priv done: bool
+}
+
+pub fn Live.finish(move live: net.Live) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let net.Live { conn, head: _, host: _, rest: _, left: _, chunks: _, done: _ } = move live
+    conn.close()
+}
+
+/// The next piece of the body, without chunked framing, or `None` at the end.
+pub fn Live.next_chunk(mut live: net.Live, limits: net.Limits, cancel: std.tasks.CancelSource) -> Option<Vec<u8>>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    loop {
+        if live.done { return .None }
+        let eof = false
+        let raw = std.mem.take(mut live.rest)
+        if raw.is_empty() {
+            raw = live.conn.read(live.host, limits, cancel)?
+            eof = raw.is_empty()
+        }
+        match live.head.framing {
+            .Empty => { live.done = true }
+            .UntilClose => {
+                if eof { live.done = true } else { return .Some(raw) }
+            }
+            .Length(_) => {
+                if eof { fail net.fault(.Closed, "${live.host} closed the connection with ${live.left} bytes still to come") }
+                if raw.len() > live.left { raw.truncate(live.left) }
+                live.left -= raw.len()
+                live.done = live.left == 0
+                return .Some(raw)
+            }
+            .Chunked => {
+                if eof { fail net.fault(.Closed, "${live.host} closed the connection before the body was complete") }
+                let out = std.bytes.Bytes.new()
+                live.chunks.feed(raw, mut out)?
+                live.done = live.chunks.is_done()
+                if out.len() > 0 { return .Some(std.bytes.Bytes.into_vec(move out)) }
+            }
+        }
+    }
+}
+
+/// Connects, sends one request and reads the head of the reply. Adds a hop to `x` as soon as
+/// there is something to show, so a failure still says how far it got.
+priv fn open_exchange(o: core.Outgoing, body: Vec<u8>, mut jar: http.CookieJar, limits: net.Limits, cancel: std.tasks.CancelSource, mut x: net.Exchange) -> net.Live
+    needs { http.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let url = http.parse_url(o.url) ?? fail net.fault(.BadRequest, "\"${o.url}\" isn't a URL Lancet can send to")
+    let secure = url.scheme is .Https
+    let host = bare_host(url.host)
+    let port = if url.port == 0 { http.default_port(url.scheme) } else { url.port }
+    let path = path_of(url.target)
+    let cookie = jar.cookie_header(url.host, path, secure, now_secs())
+    let sent = net.full_headers(o, url, body.len(), cookie)
+    let wire = net.write_head(o.method, url.target, sent)?
+    wire.push_bytes(body.view_of())
+    x.hops.push(net.Hop { method: o.method.clone(), url: o.url.clone(), sent: move sent, sent_body_len: body.len() })
+    let at = x.hops.len() - 1
+
+    let t0 = std.sys.Clock.now()
+    let addresses = net.resolve_host(host)?
+    let t1 = std.sys.Clock.now()
+    x.hops[at].timings.dns = t1 - t0
+    let conn = net.dial(addresses, port, host, limits, cancel)?
+    x.hops[at].address = conn.address.clone()
+    let t2 = std.sys.Clock.now()
+    x.hops[at].timings.connect = t2 - t1
+    if secure {
+        conn = net.Conn.secure(move conn, host, limits, cancel)?
+        x.hops[at].timings.tls = std.sys.Clock.now() - t2
+    }
+    let t3 = std.sys.Clock.now()
+    let read: Result<(net.ReplyHead, Vec<u8>), net.Failure> = try {
+        conn.write_all(wire, host, limits, cancel)?
+        let got = read_head(mut conn, o.method, host, limits, cancel)?
+        .Ok(got)
+    } catch { e => .Err(e) }
+    match move read {
+        .Err(e) => {
+            conn.close()
+            fail e
+        }
+        .Ok(got) => {
+            let head = got.0.clone()
+            x.hops[at].timings.wait = std.sys.Clock.now() - t3
+            x.hops[at].status = head.status
+            x.hops[at].reason = head.reason.clone()
+            x.hops[at].version = head.version.clone()
+            x.hops[at].headers = head.headers.clone()
+            for h in head.headers {
+                if core.eq_ignore_case(h.name, "Set-Cookie") {
+                    let line = net.CookieLine { host: url.host.clone(), path: path.clone(), secure, line: h.value.clone(), at: now_secs() }
+                    if jar.store_set_cookie(line.host, line.path, secure, line.line, line.at) { x.cookies.push(move line) }
+                }
+            }
+            let left = if head.framing is .Length(n) { n } else { 0 }
+            let done = head.framing is .Empty || head.framing == net.Framing.Length(0)
+            net.Live { conn: move conn, head: move head, host: move host, rest: got.1.clone(), left, chunks: net.Dechunker {}, done }
+        }
+    }
+}
+
+/// Reads until a final reply head is in, skipping `100 Continue` and its kind. Also returns the
+/// body bytes that came along.
+priv fn read_head(mut conn: net.Conn, method: str, host: str, limits: net.Limits, cancel: std.tasks.CancelSource) -> (net.ReplyHead, Vec<u8>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        while net.head_end(rx.view_of()) is .Some(end) {
+            let head = net.parse_head(rx.view_range(0, end), method)?
+            let rest: Vec<u8> = []
+            for b in rx.view_range(end, rx.len()) { rest.push(b) }
+            if head.status >= 200 || head.status == 101 { return (head, rest) }
+            rx = std.bytes.Bytes.from_vec(move rest)
+        }
+        if rx.len() > net.MAX_HEAD { fail net.fault(.BadReply, "$host sent more than ${net.MAX_HEAD / 1024} KB of headers") }
+        let more = conn.read(host, limits, cancel)?
+        if more.is_empty() {
+            fail if rx.len() == 0 { net.fault(.Closed, "$host closed the connection without answering") } else {
+                net.fault(.BadReply, "$host closed the connection in the middle of its headers")
+            }
+        }
+        rx.push_bytes(more.view_of())
+    }
+}
+
+/// `[::1]` is `::1` to everything but a URL.
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { core.cut(host, 1, host.len() - 1) } else { host.clone() }
+}
+
+priv fn path_of(target: str) -> str { core.cut(target, 0, target.find("?") ?? target.len()) }

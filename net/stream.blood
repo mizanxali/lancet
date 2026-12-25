@@ -1,0 +1,204 @@
+/// Long-lived connections: server-sent events and WebSockets.
+namespace net
+
+/// How many times in a row a dropped event stream is retried before giving up.
+const MAX_RETRIES: u64 = 5
+
+priv fn emit(events: std.sync.Sink<net.StreamEvent>, move e: net.StreamEvent) {
+    // A closed channel means the listener is gone; the cancel flag ends the stream.
+    let _ = events.send(move e)
+}
+
+priv fn listen_sse(first: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>)
+    needs { http.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let o = first.clone()
+    let failures: u64 = 0
+    let delay_ms: u64 = 3_000
+    let last_id: str = ""
+    loop {
+        if !last_id.is_empty() { core.set_pair(mut o.headers, "Last-Event-ID", last_id) }
+        let ended: Option<net.Failure> = try {
+            listen_once(mut o, body, options, cancel, events, mut failures, mut delay_ms, mut last_id)?
+            .Some(net.fault(.Closed, "The server closed the stream"))
+        } catch { e => .Some(e) }
+        let .Some(why) = ended else { return }
+        if why.kind == .Cancelled { return emit(events, .Closed { code: 0, reason: "Stopped" }) }
+        let hopeless = why.kind != .Closed && why.kind != .Refused && why.kind != .Timeout && why.kind != .Unreachable
+        failures += 1
+        if hopeless || failures > MAX_RETRIES { return emit(events, .Failed(why)) }
+        emit(events, .Retrying { delay_ms, why: why.message.clone() })
+        let until = std.sys.Clock.now() + delay_ms * 1_000_000
+        while std.sys.Clock.now() < until && !cancel.is_cancelled() { pause(SLICE_NS) }
+    }
+}
+
+/// Sleeps without tying up a cancel check for longer than `ns`.
+priv fn pause(ns: u64) needs { std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() ?? return
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = http.poll.wait_until(mut poller, mut events, .Some(std.sys.Clock.now() + ns)) ?? .TimedOut
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// One connection's worth of events. Returns when the server ends it.
+priv fn listen_once(mut o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>,
+    mut failures: u64, mut delay_ms: u64, mut last_id: str)
+    needs { http.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { net.Failure } {
+    let jar = load_jar(options.cookies)?
+    let x = net.Exchange {}
+    let live = loop {
+        let limits = limits_from_now(o.options.timeout_ms)
+        let opened = open_exchange(o, body, mut jar, limits, cancel, mut x)?
+        let next = if o.options.follow_redirects { net.redirect_target(opened.head, o.url) } else { Option<str>.None }
+        if next is .Some(target) {
+            opened.finish()
+            if x.hops.len() > MAX_REDIRECTS { fail net.fault(.TooManyRedirects, "Stopped after $MAX_REDIRECTS redirects") }
+            o = net.redirected(o, x.status(), target)
+            continue
+        }
+        break move opened
+    }
+    let read: Option<net.Failure> = try {
+        read_events(mut live, x.hops[x.hops.len() - 1].clone(), cancel, events, mut failures, mut delay_ms, mut last_id)?
+        .None
+    } catch { e => .Some(e) }
+    live.finish()
+    if read is .Some(e) { fail e }
+}
+
+priv fn read_events(mut live: net.Live, hop: net.Hop, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>,
+    mut failures: u64, mut delay_ms: u64, mut last_id: str)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { net.Failure } {
+    let kind = core.find_pair(hop.headers, "Content-Type") ?? ""
+    let status = hop.status
+    emit(events, .Opened(hop.clone()))
+    let forever = net.Limits { deadline: std.u64.MAX, timeout_ms: 0 }
+    if status != 200 || !std.text.ascii_lower_str(kind).starts_with("text/event-stream") {
+        // Show what came instead: it is usually an error message.
+        let soon = limits_from_now(5_000)
+        let text = std.bytes.Bytes.new()
+        while text.len() < 65_536 && live.next_chunk(soon, cancel)? is .Some(chunk) { text.push_bytes(chunk.view_of()) }
+        if text.len() > 0 { emit(events, .Message { event: "", id: "", text: std.text.from_utf8_lossy(text.view_of()) }) }
+        fail net.fault(.BadReply, "Expected an event stream, but the server answered $status with ${if kind.is_empty() { "no content type" } else { kind }}")
+    }
+    let parser = http.SseParser.new()
+    while live.next_chunk(forever, cancel)? is .Some(chunk) {
+        let at: u64 = 0
+        loop {
+            let step = parser.step(chunk, mut at) ?? fail net.fault(.BadReply, "The server sent a broken event stream")
+            let .Some(e) = step else { break }
+            failures = 0
+            if e.retry is .Some(ms) { delay_ms = ms }
+            if !e.id.is_empty() { last_id = e.id.clone() }
+            emit(events, .Message { event: e.event.clone(), id: e.id.clone(), text: e.data.clone() })
+        }
+    }
+}
+
+priv fn converse_ws(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let host = core.host_of(o.url)
+    try {
+        let jar = load_jar(options.cookies)?
+        let extra: Vec<(str, str)> = []
+        let protocol: Option<str> = .None
+        for h in o.headers {
+            if core.eq_ignore_case(h.name, "Sec-WebSocket-Protocol") { protocol = .Some(h.value.clone()) } else { extra.push((h.name.clone(), h.value.clone())) }
+        }
+        if core.find_pair(o.headers, "User-Agent") is .None { extra.push(("User-Agent", core.USER_AGENT.clone())) }
+        if core.find_pair(o.headers, "Cookie") is .None {
+            if jar.cookie_header(host, "/", o.url.starts_with("wss://"), now_secs()) is .Some(c) { extra.push(("Cookie", c)) }
+        }
+        let config = http.WsDialConfig {
+            allow_insecure: true, allow_private_ips: true
+            connect_timeout_ms: if o.options.timeout_ms == 0 { 30_000 } else { o.options.timeout_ms }
+            client: http.WsClientConfig { max_frame_bytes: 16_777_216, max_message_bytes: 16_777_216 }
+        }
+        let started = std.sys.Clock.now()
+        let conn = try { http.WsConn.connect(o.url, extra.view_of(), protocol, config)? } catch { e => fail ws_failure(e, host) }
+        let sent = [core.Pair { name: h.0.clone(), value: h.1.clone() } for h in extra]
+        let headers: Vec<core.Pair> = []
+        if conn.protocol_cloned() is .Some(p) { headers.push(core.Pair { name: "Sec-WebSocket-Protocol", value: move p }) }
+        emit(events, .Opened(net.Hop {
+            method: "GET", url: o.url.clone(), sent: move sent, status: 101, reason: "Switching Protocols", headers: move headers
+            timings: net.Timings { connect: std.sys.Clock.now() - started }
+        }))
+        let ended: Option<net.Failure> = try { talk(mut conn, host, cancel, commands, events)?; .None } catch { e => .Some(e) }
+        conn.close(http.WsClose.normal(), 500)
+        if ended is .Some(e) { fail e }
+    } catch {
+        e => emit(events, if e.kind == .Cancelled { net.StreamEvent.Closed { code: 1000, reason: "Closed by you" } } else { net.StreamEvent.Failed(e) })
+    }
+}
+
+/// Alternates between sending commands and reading events until the connection ends.
+priv fn talk(mut conn: http.WsConn, host: str, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { net.Failure } {
+    loop {
+        if cancel.is_cancelled() { fail net.fault(.Cancelled, "Cancelled") }
+        while commands.try_recv() is .Ok(command) {
+            if command is .Close { fail net.fault(.Cancelled, "Cancelled") }
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            try {
+                match command {
+                    .Text(text) => {
+                        conn.send_text(text, deadline)?
+                        emit(events, .Sent(text.clone()))
+                    }
+                    .Binary(bytes) => {
+                        conn.send_binary(bytes, deadline)?
+                        emit(events, .Sent("${bytes.len()} bytes"))
+                    }
+                    .Ping => {
+                        conn.send_ping([], deadline)?
+                        emit(events, .Sent("ping"))
+                    }
+                    .Close => {}
+                }
+            } catch { e => fail ws_failure(e, host) }
+        }
+        let got = try { conn.next_event(std.sys.Clock.now() + SLICE_NS)? } catch { e => fail ws_failure(e, host) }
+        let .Some(event) = move got else { continue }
+        match move event {
+            .Opened { .. } => {}
+            .Message(m) => match move m {
+                .Text(text) => emit(events, .Message { event: "", id: "", text })
+                .Binary(bytes) => emit(events, .Binary(move bytes))
+            }
+            .Ping(_) => emit(events, .Ping)
+            .Pong(_) => emit(events, .Pong)
+            .Closed(why) => {
+                emit(events, closed_event(why))
+                return
+            }
+        }
+    }
+}
+
+priv fn closed_event(why: http.WsClosed) -> net.StreamEvent {
+    match why {
+        .Clean(close) => match close {
+            .Status { code, reason } => .Closed { code, reason: reason.clone() }
+            .NoStatus => .Closed { code: 1005, reason: "" }
+        }
+        .Abnormal => .Closed { code: 1006, reason: "The connection dropped without a goodbye" }
+    }
+}
+
+priv fn ws_failure(e: http.WsConnError, host: str) -> net.Failure {
+    match e {
+        .Protocol(p) => match p {
+            .BadUpgrade { status, why } => net.fault(.BadReply, "$host answered $status instead of opening a WebSocket ($why)")
+            .BadUrl { url } => net.fault(.BadRequest, "\"$url\" isn't a WebSocket URL")
+            .BadHeader { why } => net.fault(.BadRequest, "A header can't be sent ($why)")
+            other => net.fault(.BadReply, "The WebSocket with $host broke ($other)")
+        }
+        .Transport(t) => match t {
+            .NoAddress { .. } => net.fault(.Dns, "There is no address for $host. Check the spelling and your connection.")
+            .Timeout {} => net.fault(.Timeout, "$host didn't answer in time")
+            .Cancelled {} => net.fault(.Cancelled, "Cancelled")
+            .Network { err } => io_failure(err.kind, host)
+            other => net.fault(.Tls, "Connecting to $host failed ($other)")
+        }
+    }
+}

@@ -156,11 +156,17 @@ pub fn text_cells(text: str) -> u64 {
     col
 }
 
+/// Room for the line numbers.
+pub fn Code.gutter(c: gui.Code, cell: f32) -> f32 {
+    let digits = "${c.line_count()}".len()
+    std.num.max(GUTTER, digits.to_f32() * cell + 24.0)
+}
+
 /// The byte offset under a point inside the text area.
 pub fn Code.hit(c: gui.Code, x: f32, y: f32, cell: f32) -> u64 {
     let row = y / ROW_H + c.top
     if row < 0.0 { return 0 }
-    c.offset_at(row.to_u64(), std.num.max((x - GUTTER) / cell, 0.0f32))
+    c.offset_at(row.to_u64(), std.num.max((x - c.gutter(cell)) / cell, 0.0f32))
 }
 
 /// The matches that touch `from..to`.

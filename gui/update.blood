@@ -574,7 +574,7 @@ priv fn send(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { sql.Db, std.s
         start(mut s, .Stream { ctx: context(s), request: move r })
     } else {
         s.tabs[i].shown = if s.tabs[i].shown is .Past { .Body } else { s.tabs[i].shown }
-        start(mut s, .Send { ctx: context(s), request: move r, cols: gui.area_cols(s, .Response) })
+        start(mut s, .Send { ctx: context(s), request: move r, cols: gui.area_cols(s, .Response, GUTTER) })
     }
 }
 
@@ -660,7 +660,7 @@ priv fn show_past(mut s: gui.State, id: i64) needs { sql.Db } fails { sql.Error 
     let at = s.tabs[i].past.find_index({ p => p.id == id }) ?? return
     let .Some(out) = app.reopen(s.tabs[i].past[at])? else { return }
     let lang = gui.lang_for(out.header("Content-Type"))
-    s.tabs[i].response = gui.Code.new(gui.display_text(out.body, lang), lang, true, gui.area_cols(s, .Response))
+    s.tabs[i].response = gui.Code.new(gui.display_text(out.body, lang), lang, true, gui.area_cols(s, .Response, GUTTER))
     s.tabs[i].outcome = .Some(move out)
     s.tabs[i].problems = []
     s.tabs[i].shown = .Body
@@ -672,7 +672,7 @@ priv fn pick_event(mut s: gui.State, at: u64) {
     s.tabs[i].picked = .Some(at)
     let text = s.tabs[i].log[at].text.clone()
     let pretty = std.json.format_pretty(text) ?? text.clone()
-    s.tabs[i].response = gui.Code.new(pretty, if pretty.starts_with("{") || pretty.starts_with("[") { .Json } else { .Plain }, true, gui.area_cols(s, .Response))
+    s.tabs[i].response = gui.Code.new(pretty, if pretty.starts_with("{") || pretty.starts_with("[") { .Json } else { .Plain }, true, gui.area_cols(s, .Response, GUTTER))
 }
 
 priv fn save_body(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { ui.desktop.Host, std.sys.Fs } fails { std.sys.IoError } {

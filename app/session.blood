@@ -88,3 +88,24 @@ test "times and sizes read well" {
     assert app.show_time(1_500) == "1 µs" && app.show_time(812_400_000) == "812 ms" && app.show_time(1_240_000_000) == "1.24 s"
     assert app.show_size(512) == "512 B" && app.show_size(4_200) == "4.1 KB" && app.show_size(5_242_880) == "5.0 MB"
 }
+
+test "the database is copied aside before its tables change" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("lancet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.db")?
+        provide { sql.sqlite.Open(path, app.open_options()) } {
+            app.back_up(path)?
+            let ws = store.prepare()?
+            let _ = store.add_request(ws, .None, core.Request { name: "Kept" })?
+            app.back_up(path)?
+            assert !std.sys.Fs.exists("$path.backup")?
+            // Pretend this file was made by an older version.
+            sql.exec_script("UPDATE schema_migrations SET version = 0")?
+            app.back_up(path)?
+        }
+        provide { sql.sqlite.Open("$path.backup", app.open_options()) } {
+            assert sql"SELECT name FROM request".scalar<str>()? == "Kept"
+        }
+    }
+}

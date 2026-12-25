@@ -56,6 +56,7 @@ priv fn reply_to(move e: ui.InputEvent, area: gui.Area, selecting: bool, read_on
 }
 
 priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f32, p: gui.Palette) {
+    let gutter = c.gutter(cell)
     let first = c.top.to_u64()
     let shift = (c.top - first.to_f32()) * ROW_H
     let shown = (h / ROW_H).to_u64() + 2
@@ -69,21 +70,21 @@ priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f
         if from != to && from <= end && to >= start {
             let a = if from > start { c.col_of(from) } else { 0 }
             let b = if to <= end { c.col_in(r, to) } else { c.col_in(r, end) + 1 }
-            mark(mut v, GUTTER + a.to_f32() * cell, y, std.num.max((b - std.num.min(a, b)).to_f32() * cell, 2.0f32), p.selection)
+            mark(mut v, gutter + a.to_f32() * cell, y, std.num.max((b - std.num.min(a, b)).to_f32() * cell, 2.0f32), p.selection)
         }
         if !c.needle.is_empty() {
             for hit in c.hits_in(start, end) {
                 let a = c.col_in(r, std.num.max(hit, start))
                 let b = c.col_in(r, std.num.min(hit + c.needle.len(), end))
                 let current = c.found[c.found_at] == hit
-                mark(mut v, GUTTER + a.to_f32() * cell, y, (b - std.num.min(a, b)).to_f32() * cell, if current { p.hit_now } else { p.hit })
+                mark(mut v, gutter + a.to_f32() * cell, y, (b - std.num.min(a, b)).to_f32() * cell, if current { p.hit_now } else { p.hit })
             }
         }
     }
     if c.focused && !c.read_only {
         let row = c.row_of(c.caret)
         if row >= first && row < last {
-            let x = GUTTER + (c.col_of(c.caret) + gui.text_cells(c.composing)).to_f32() * cell
+            let x = gutter + (c.col_of(c.caret) + gui.text_cells(c.composing)).to_f32() * cell
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (row - first).to_f32() * ROW_H - shift + 1.0, 1.5, ROW_H - 2.0), fill: p.accent })
         }
     }
@@ -99,7 +100,7 @@ priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f
         let y = (r - first).to_f32() * ROW_H - shift
         if !c.is_wrapped(r) {
             let label = "${c.line_of(r)}"
-            write(mut v, label, GUTTER - 14.0 - label.len().to_f32() * cell, y, cell, p.faint, font)
+            write(mut v, label, gutter - 14.0 - label.len().to_f32() * cell, y, cell, p.faint, font)
         }
         let start = c.row_start(r)
         let row_text: view str = c.text[start..c.row_end(r)]
@@ -108,7 +109,7 @@ priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f
         for t in gui.row_tokens(c, r) {
             let piece: view str = row_text[at..t.to]
             if t.tone != .Plain || !piece.trim_view().is_empty() {
-                write(mut v, piece, GUTTER + col.to_f32() * cell, y, cell, tone_color(t.tone, p), font)
+                write(mut v, piece, gutter + col.to_f32() * cell, y, cell, tone_color(t.tone, p), font)
             }
             col += gui.text_cells(piece)
             at = t.to
@@ -116,7 +117,7 @@ priv fn paint_code(mut v: ui.View<gui.Msg>, c: gui.Code, w: f32, h: f32, cell: f
     }
     if !c.composing.is_empty() {
         let row = c.row_of(c.caret)
-        if row >= first { write(mut v, c.composing, GUTTER + c.col_of(c.caret).to_f32() * cell, (row - first).to_f32() * ROW_H - shift, cell, p.accent, font) }
+        if row >= first { write(mut v, c.composing, gutter + c.col_of(c.caret).to_f32() * cell, (row - first).to_f32() * ROW_H - shift, cell, p.accent, font) }
     }
 }
 

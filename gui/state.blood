@@ -194,6 +194,8 @@ pub struct News { pub ticket: u64, pub report: gui.Report }
 pub struct State {
     pub database: str
     pub home: str = ""
+    /// Seconds ahead of UTC, for showing times.
+    pub zone_s: i64 = 0
     pub workspace: i64
     pub workspaces: Vec<store.Workspace> = []
     pub folders: Vec<store.Folder> = []

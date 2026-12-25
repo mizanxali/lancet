@@ -4,7 +4,7 @@ namespace gui
 pub fn response_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geometry, k: gui.Look) {
     if t.request.protocol is .Sse | .WebSocket { return stream_pane(mut v, s, t, k) }
     summary(mut v, t, k)
-    if t.shown is .Past { return past_list(mut v, t, k) }
+    if t.shown is .Past { return past_list(mut v, t, s.zone_s, k) }
     if !t.problems.is_empty() { return problems(mut v, t.problems, k) }
     let .Some(out) = t.outcome else {
         return gui.centered(mut v, if t.ticket is .Some(_) { "Waiting for the server…" } else { "Press ⌘↩ to send." }, k)
@@ -154,13 +154,19 @@ priv fn timing_view(mut v: ui.View<gui.Msg>, out: app.Outcome, w: f32, k: gui.Lo
     }
 }
 
-/// `14:03:22`, in UTC offset by the machine's zone when it is known.
-pub fn clock_text(ns: i64) -> str {
-    let t = std.time.format_rfc3339(std.time.Timestamp { ns })
+/// `2026-12-25 14:03:22` on this Mac's clock.
+pub fn local_text(ns: i64, zone_s: i64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ns + zone_s * 1_000_000_000 })
+    if t.len() < 19 { t } else { "${core.cut(t, 0, 10)} ${core.cut(t, 11, 19)}" }
+}
+
+/// `14:03:22` on this Mac's clock.
+pub fn clock_text(ns: i64, zone_s: i64) -> str {
+    let t = gui.local_text(ns, zone_s)
     if t.len() < 19 { t } else { core.cut(t, 11, 19) }
 }
 
-priv fn past_list(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
+priv fn past_list(mut v: ui.View<gui.Msg>, t: gui.Tab, zone_s: i64, k: gui.Look) {
     if t.past.is_empty() { return gui.centered(mut v, "Responses to this request will be listed here.", k) }
     v.scroll("past", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
         for p in t.past {
@@ -169,8 +175,7 @@ priv fn past_list(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
             v.row("p${p.id}", ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                 v.on_click(.ShowPast(p.id))
                 gui.short_words(mut v, "status", if p.status > 0 { "${p.status}" } else { "Fail" }, .Fixed(34.0), 12.5, ui.FACE_SEMIBOLD, gui.status_color(p.status, k.p))
-                let day = std.time.format_rfc3339(std.time.Timestamp { ns: p.at })
-                gui.short_words(mut v, "when", "${core.cut(day, 0, 10)} ${clock_text(p.at)} UTC", .Fixed(158.0), 12.0, ui.FACE_REGULAR, k.p.muted)
+                gui.short_words(mut v, "when", gui.local_text(p.at, zone_s), .Fixed(134.0), 12.0, ui.FACE_REGULAR, k.p.muted)
                 gui.short_words(mut v, "url", if p.failure.is_empty() { p.url } else { p.failure }, .Fill, 12.0, ui.FACE_REGULAR, k.p.text)
                 gui.short_words(mut v, "time", app.show_time(p.elapsed.to_u64()), .Fixed(58.0), 12.0, ui.FACE_REGULAR, k.p.muted)
             }
@@ -192,7 +197,7 @@ priv fn stream_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: gui.Lo
         v.scroll("log", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
             // Newest first, so a busy stream stays readable without chasing the scroll position.
             let shown = std.num.min(t.log.len(), 300u64)
-            for n in 0..shown { log_line(mut v, t, t.log.len() - 1 - n, k) }
+            for n in 0..shown { log_line(mut v, t, t.log.len() - 1 - n, s.zone_s, k) }
         }
     }
     if t.picked is .Some(_) {
@@ -209,13 +214,13 @@ priv fn stream_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, k: gui.Lo
     }
 }
 
-priv fn log_line(mut v: ui.View<gui.Msg>, t: gui.Tab, i: u64, k: gui.Look) {
+priv fn log_line(mut v: ui.View<gui.Msg>, t: gui.Tab, i: u64, zone_s: i64, k: gui.Look) {
     let l = t.log[i]
     let on = t.picked == .Some(i)
     let st = v.style(ui.Style { radius: 5.0, bg: .Some(if on { k.p.chosen } else { ui.Color.clear() }), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
     v.row_ix(i, ui.Box { h: .Fixed(25.0), align: .Center, gap: 8.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         v.on_click(.PickEvent(i))
-        gui.short_words(mut v, "at", gui.clock_text(l.at), .Fixed(56.0), 11.5, ui.FACE_REGULAR, k.p.faint)
+        gui.short_words(mut v, "at", gui.clock_text(l.at, zone_s), .Fixed(56.0), 11.5, ui.FACE_REGULAR, k.p.faint)
         let (mark, color) = match l.kind {
             "in" => ("↓", k.p.good)
             "out" => ("↑", k.p.info)

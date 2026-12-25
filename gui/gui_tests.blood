@@ -190,3 +190,31 @@ test "every panel, protocol and section draws at every size" {
         }
     }
 }
+
+test "drawing and scrolling a 5 MB response stays well inside a frame" {
+    provide { Desk } {
+        let s = fresh()?
+        let row = "{\"id\": 12345, \"name\": \"Ada Lovelace\", \"tags\": [\"math\", \"engines\"], \"score\": 12.5, \"active\": true}"
+        let json = "[$row"
+        for _ in 0..50_000u64 { json.push(",") ; json.push(row) }
+        json.push("]")
+        let body = std.bytes.of_str(json)
+        let text = gui.display_text(body, .Json)
+        s.tabs[0].response = gui.Code.new(text, .Json, true, 70)
+        s.tabs[0].outcome = .Some(app.Outcome {
+            past: store.Past { id: 1, request_id: .None, at: 0, protocol: "HTTP", method: "GET", url: "", status: 200, elapsed: 1, size: 1, failure: "" }
+            detail: app.Detail {}, body: move body
+        })
+        let w = scene(s)
+        let total: u64 = 0
+        for i in 0..60u64 {
+            let start = std.perf.now_ns()
+            gui.update(mut s, .Code { area: .Response, event: .Wheel(if i == 30 { 9_000_000.0 } else { 130.0 }) }, mut ui.Cmds.new())
+            redraw(mut w, s)
+            total += std.perf.now_ns() - start
+        }
+        assert s.tabs[0].response.top > 100_000.0
+        // Measured at 0.5 ms a frame on an M-series Mac without optimisation; a frame has 8 to 16.
+        assert total / 60 < 8_000_000
+    }
+}

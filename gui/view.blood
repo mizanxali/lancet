@@ -100,7 +100,7 @@ pub fn quiet_button(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: 
 /// A small button with an SF Symbol. `label` is what VoiceOver reads.
 pub fn icon_button(mut v: ui.View<gui.Msg>, key: str, label: str, symbol: str, k: Look, move msg: gui.Msg) {
     let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.p.hover), pressed_bg: .Some(k.p.chosen) })
-    v.stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.system_symbol("icon", symbol, 16.0, 12.0, 5, .Color(k.p.muted))
     }
@@ -156,7 +156,7 @@ priv fn branch(mut v: ui.View<gui.Msg>, s: gui.State, parent: Option<i64>, depth
         let st = tree_style(mut v, false, k)
         v.row("f${f.id}", ui.Box { h: .Fixed(27.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets { left: 7.0 + depth.to_f32() * 13.0, right: 2.0 } }) { mut v =>
             v.on_click(.ToggleFolder(f.id))
-            words(mut v, "arrow", if closed { "▸" } else { "▾" }, 10.0, ui.FACE_REGULAR, k.p.faint)
+            v.system_symbol("arrow", if closed { "chevron.right" } else { "chevron.down" }, 12.0, 9.0, 6, .Color(k.p.faint))
             short_words(mut v, "name", f.name, .Fill, 12.5, ui.FACE_MEDIUM, k.p.text)
             icon_button(mut v, "add", "New request in ${f.name}", "plus", k, .NewRequest(.Some(f.id)))
             icon_button(mut v, "edit", "Settings of ${f.name}", "ellipsis", k, .Show(.Folder(f.id)))

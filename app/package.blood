@@ -1,6 +1,7 @@
 Package {
     name: "app"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
     deps: [
         Dep { name: "core" }
         Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

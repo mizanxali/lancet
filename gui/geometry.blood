@@ -48,22 +48,24 @@ priv fn at_least(h: f32) -> f32 { std.num.max(h, 40.0f32) }
 /// Whole rows that fit in a text area.
 pub fn area_rows(s: gui.State, area: gui.Area) -> u64 { std.num.max((gui.area_size(s, area).1 / ROW_H).to_u64(), 1u64) }
 
-/// Characters that fit across a text area.
-pub fn area_cols(s: gui.State, area: gui.Area) -> u64 {
-    std.num.max(((gui.area_size(s, area).0 - GUTTER - PAD) / s.cell).to_u64(), 8u64)
+/// Characters that fit across a text area whose line numbers take `gutter`.
+pub fn area_cols(s: gui.State, area: gui.Area, gutter: f32) -> u64 {
+    std.num.max(((gui.area_size(s, area).0 - gutter - PAD) / s.cell).to_u64(), 8u64)
 }
 
 /// Wraps every text area of the active tab to its current width.
 pub fn refit(mut s: gui.State) {
     if !s.has_tab() { return }
-    let body = gui.area_cols(s, .Body)
-    let query = gui.area_cols(s, .Query)
-    let response = gui.area_cols(s, .Response)
-    let rows = gui.area_rows(s, .Response)
     let i = s.active
+    let cell = s.cell
+    let body = gui.area_cols(s, .Body, s.tabs[i].body.gutter(cell))
+    let query = gui.area_cols(s, .Query, s.tabs[i].query.gutter(cell))
+    let variables = gui.area_cols(s, .Variables, s.tabs[i].variables.gutter(cell))
+    let response = gui.area_cols(s, .Response, s.tabs[i].response.gutter(cell))
+    let rows = gui.area_rows(s, .Response)
     s.tabs[i].body.fit(body)
     s.tabs[i].query.fit(query)
-    s.tabs[i].variables.fit(query)
+    s.tabs[i].variables.fit(variables)
     s.tabs[i].response.fit(response)
     s.tabs[i].response.clamp(rows)
 }

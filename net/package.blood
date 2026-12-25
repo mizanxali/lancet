@@ -1,6 +1,6 @@
 Package {
     name: "net"
-    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "core" }
         Dep { name: "brotli", source: .Blood, caps: [] }

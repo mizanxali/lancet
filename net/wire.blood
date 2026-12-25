@@ -56,9 +56,15 @@ priv fn is_token(s: str) -> bool {
     for i in 0..s.len() {
         let c = s.byte(i)
         let word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-        if !word && !"!#$$%&'*+-.^_`|~".contains_byte(c) { return false }
+        if !word && !is_token_mark(c) { return false }
     }
     !s.is_empty()
+}
+
+priv fn is_token_mark(c: u8) -> bool {
+    let marks: [u8] = "!#$$%&'*+-.^_`|~"
+    for m in marks { if m == c { return true } }
+    false
 }
 
 @derive(Copy, Eq, Show)
@@ -110,7 +116,6 @@ pub fn parse_head(rx: [u8], method: str) -> net.ReplyHead fails { net.Failure } 
         headers.push(core.Pair { name: line[..colon].trim(), value: line[colon + 1..].trim() })
     }
     let framing = framing_of(status, method, headers)?
-    core.Pair.of("", "")
     net.ReplyHead {
         version: core.cut(first, 0, space)
         status
@@ -202,9 +207,9 @@ pub fn decompress(encoding: str, move body: Vec<u8>, max: u64) -> (Vec<u8>, str)
         let name = std.text.ascii_lower_str(layers[i].trim())
         if name.is_empty() || name == "identity" || out.is_empty() { continue }
         let next: Option<Vec<u8>> = if name == "br" {
-            try { .Some(brotli.decompress(out, max)?) } catch { brotli.Error => .None }
+            try { .Some(brotli.decompress(out, max)?) } catch { _e => .None }
         } else {
-            try { .Some(http.decode_content(name, out, max)?) } catch { http.ResponseError => .None }
+            try { .Some(http.decode_content(name, out, max)?) } catch { _e => .None }
         }
         if move next is .Some(plain) { out = move plain } else {
             return (out, "The body says it is $name-compressed but couldn't be decompressed within the size limit, so it is shown as sent.")

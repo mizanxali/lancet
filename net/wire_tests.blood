@@ -5,7 +5,7 @@ priv fn out(method: str, url: str, headers: Vec<core.Pair>) -> core.Outgoing {
 }
 
 test "headers go out as written, duplicates and a custom Host included" {
-    let mine = [core.Pair.of("X-A", "1"), core.Pair.of("host", "other.test"), core.Pair.of("X-A", "2"), core.Pair.of("user-agent", "me")]
+    let mine: Vec<core.Pair> = [core.Pair.of("X-A", "1"), core.Pair.of("host", "other.test"), core.Pair.of("X-A", "2"), core.Pair.of("user-agent", "me")]
     let o = out("GET", "http://a.test:81/x", mine)
     let sent = net.full_headers(o, http.parse_url(o.url)?, 0, .Some("s=1"))
     let text = net.write_head("GET", "/x", sent)?.to_str()?

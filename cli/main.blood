@@ -1,0 +1,194 @@
+/// The `lancet` command.
+namespace lancet
+
+@derive(cli.Command)
+@cli.Command(about: "Send the requests saved in Lancet, or save one from curl.")
+pub struct Args {
+    @cli.Command(help: "Database file to use instead of the usual one", default: "")
+    db: str
+    command: lancet.Command
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Save the request in a curl command")
+    Curl {
+        @cli.Command(positional: true, help: "The whole command in quotes, or - to read it from stdin")
+        command: str
+        @cli.Command(short: "n", help: "What to call the request", default: "")
+        name: str
+    }
+    @cli.Command(help: "Send a saved request and print the body of the response")
+    Run {
+        @cli.Command(positional: true, help: "Its name, or folder/name")
+        request: str
+        @cli.Command(short: "e", help: "Environment to use", default: "")
+        env: str
+        @cli.Command(short: "i", help: "Print the status and headers too")
+        include: bool
+        @cli.Command(short: "f", help: "Exit with 22 when the status is 400 or more")
+        fail: bool
+    }
+    @cli.Command(help: "List the saved requests")
+    List
+    @cli.Command(help: "Show a saved request as a curl command")
+    Show {
+        @cli.Command(positional: true, help: "Its name, or folder/name")
+        request: str
+        @cli.Command(short: "e", help: "Environment to use", default: "")
+        env: str
+        @cli.Command(help: "Write secrets out instead of hiding them")
+        reveal: bool
+    }
+    @cli.Command(help: "Show what was sent lately")
+    History {
+        @cli.Command(short: "n", help: "How many to show", default: "20")
+        count: u64
+    }
+    @cli.Command(help: "Set a variable. A secret goes to the Keychain")
+    Set {
+        @cli.Command(positional: true, help: "Its name")
+        name: str
+        @cli.Command(positional: true, help: "Its value, or - to read it from stdin")
+        value: str
+        @cli.Command(short: "e", help: "Environment to set it in, made if needed. Without one it applies everywhere", default: "")
+        env: str
+        @cli.Command(help: "Keep the value in the Keychain")
+        secret: bool
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = cli.parse_versioned<Args>("lancet", app.VERSION, std.os.args())?
+            let path = app.database_path(args.db)?
+            provide {
+                std.tasks.PoolTasks, http.DnsLookup, net.ExtraRoots(app.roots_path(path)), net.Engine.Live
+                sql.sqlite.Open(path, app.open_options()), ui.desktop.CredentialHost.Live
+            } {
+                app.back_up(path)?
+                lancet.execute(args.command, store.prepare()?)?
+            }
+        } catch {
+            std.sys.IoError { path, kind } => complain("$path: ${std.text.show(kind)}")
+            app.NoSuch { what, name } => complain("There is no $what called \"$name\"")
+            core.CurlError { message } => complain(message)
+            std.Malformed { .. } => complain("The input isn't valid text")
+            ui.desktop.CredentialError.AccessDenied => complain("The Keychain refused access")
+            ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret
+                | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => complain("The Keychain couldn't save that")
+            sql.Error.Busy => complain("The database is busy. Try again in a moment.")
+            sql.Error.Connection | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
+                | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
+                | sql.Error.Usage | sql.Error.Internal => complain("The database couldn't be read or written")
+            u => cli.report(move u)
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("lancet: $message")
+    1
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+priv fn padded(text: str, width: u64) -> str {
+    let out: str = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(32))
+    out
+}
+
+/// `-` means stdin, so long or secret values stay out of shell history.
+priv fn or_stdin(value: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if value != "-" { return value.clone() }
+    let all = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    all.trim()
+}
+
+pub fn execute(command: lancet.Command, workspace: i64) -> u8
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { sql.Error, app.NoSuch, core.CurlError, std.sys.IoError, std.Malformed, ui.desktop.CredentialError } {
+    match command {
+        .Curl { command: text, name } => {
+            let parsed = core.parse_curl(or_stdin(text)?)?
+            if !name.is_empty() { parsed.request.name = name.clone() }
+            let _ = store.add_request(workspace, .None, parsed.request)?
+            for w in parsed.warnings { std.sys.Stdio.eprintln("note: $w") }
+            say("Saved \"${parsed.request.title()}\"\n")?
+            0
+        }
+        .Run { request, env, include, fail: strict } => run(workspace, request, env, include, strict)?
+        .List => {
+            let folders = store.folders(workspace)?
+            for e in store.requests(workspace)? { say("${padded(e.request.method, 7)} ${app.full_name(e, folders)}\n")? }
+            0
+        }
+        .Show { request, env, reveal } => {
+            let e = app.find_request(workspace, request)?
+            let cancel = std.tasks.CancelSource.new()
+            defer cancel.close()
+            let ready = app.prepare(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id), may_send: false }, e.request, cancel)?
+            for p in ready.problems { std.sys.Stdio.eprintln("note: $p") }
+            say("${core.to_curl(if reveal { ready.outgoing } else { ready.shown })}\n")?
+            0
+        }
+        .History { count } => {
+            for p in store.past(workspace, count.to_i64())? {
+                let when = std.time.format_rfc3339(std.time.Timestamp { ns: p.at })
+                let result = if p.failure.is_empty() { "${p.status}" } else { "failed" }
+                say("$when  ${padded(result, 6)} ${padded(p.method, 7)} ${p.url}  ${app.show_time(p.elapsed.to_u64())}\n")?
+            }
+            0
+        }
+        .Set { name, value, env, secret } => {
+            let text = or_stdin(value)?
+            let place: Option<i64> = if env.is_empty() { .None } else { .Some(environment_named(workspace, env)?) }
+            let all = store.variables(workspace)?
+            let i = all.find_index({ v => v.name == name && v.environment_id == place })
+            let id = if i is .Some(at) { all[at].id } else { store.add_variable(workspace, place, name, "", secret)? }
+            app.save_variable(store.Variable { id, environment_id: place, name: name.clone(), value: move text, secret, enabled: true })?
+            0
+        }
+    }
+}
+
+priv fn environment_named(workspace: i64, name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let all = store.environments(workspace)?
+    if all.find_index({ e => core.eq_ignore_case(e.name, name) }) is .Some(i) { return all[i].id }
+    store.add_environment(workspace, name)?
+}
+
+priv fn place_of(workspace: i64, e: store.Entry, env: str) -> app.Place needs { sql.Db } fails { sql.Error, app.NoSuch } {
+    app.Place { workspace, folder: e.folder_id, environment: app.pick_environment(workspace, env)? }
+}
+
+priv fn run(workspace: i64, name: str, env: str, include: bool, strict: bool) -> u8
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { sql.Error, app.NoSuch, std.sys.IoError } {
+    let e = app.find_request(workspace, name)?
+    if e.request.protocol is .WebSocket | .Sse { return complain("${e.request.protocol.label()} requests only run in the app for now") }
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let out = app.send(app.Context { place: place_of(workspace, e, env)?, request_id: .Some(e.id) }, e.request, cancel)?
+    if !out.problems.is_empty() {
+        for p in out.problems { std.sys.Stdio.eprintln("lancet: $p") }
+        return 1
+    }
+    if include {
+        for h in out.detail.hops {
+            say("${h.version} ${h.status} ${h.reason}\n")?
+            for line in h.headers { say("${line.name}: ${line.value}\n")? }
+            say("\n")?
+        }
+    }
+    std.sys.Stdio.write_out(out.body)?
+    if !out.detail.note.is_empty() { std.sys.Stdio.eprintln("note: ${out.detail.note}") }
+    if out.detail.failure is .Some(f) { return complain(f.message) }
+    if strict && out.past.status >= 400 {
+        std.sys.Stdio.eprintln("lancet: the server answered ${out.past.status}")
+        return 22
+    }
+    0
+}

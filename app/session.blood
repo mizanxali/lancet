@@ -1,0 +1,90 @@
+/// Where Lancet keeps its files, and small lookups both front ends need.
+namespace app
+
+pub const VERSION: str = "0.1.0"
+
+/// The folder for the database and the extra certificates. Made if it isn't there.
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = "$home/Library/Application Support/lancet"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// The database to open: `chosen` if given, or the usual one.
+pub fn database_path(chosen: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if chosen.is_empty() { "${app.data_dir()?}/lancet.db" } else { app.expand_home(chosen) }
+}
+
+/// The PEM file with certificate authorities added in Settings. It sits next to the database.
+pub fn roots_path(database: str) -> str { "$database.ca.pem" }
+
+/// Both front ends may be open at once, so writes wait for each other for a while.
+pub fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { busy_ms: 5_000, trusted: true }
+}
+
+/// Copies the database aside when opening it is about to change its tables.
+pub fn back_up(database: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if !store.needs_migration() { return }
+    // Until it is checkpointed, recent data sits in the -wal file.
+    sql.exec_script("PRAGMA wal_checkpoint(FULL)")?
+    std.sys.Fs.write("$database.backup", std.sys.Fs.read(database)?)?
+}
+
+/// The environment to use: the one named, or the one chosen last.
+pub fn pick_environment(workspace: i64, name: str) -> Option<i64> needs { sql.Db } fails { sql.Error, app.NoSuch } {
+    let all = store.environments(workspace)?
+    if name.is_empty() {
+        let last = std.num.parse_i64(store.setting("environment-$workspace")? ?? "") ?? return .None
+        return if all.any({ e => e.id == last }) { .Some(last) } else { .None }
+    }
+    let i = all.find_index({ e => core.eq_ignore_case(e.name, name) }) ?? fail NoSuch { what: "environment", name: name.clone() }
+    .Some(all[i].id)
+}
+
+@derive(Show)
+pub struct NoSuch { pub what: str, pub name: str }
+
+/// Finds a request by its name, or by `folder/name` when several share one.
+pub fn find_request(workspace: i64, name: str) -> store.Entry needs { sql.Db } fails { sql.Error, app.NoSuch } {
+    let entries = store.requests(workspace)?
+    let folders = store.folders(workspace)?
+    for e in entries { if e.request.title() == name { return e.clone() } }
+    for e in entries { if core.eq_ignore_case(app.full_name(e, folders), name) || core.eq_ignore_case(e.request.title(), name) { return e.clone() } }
+    fail NoSuch { what: "request", name: name.clone() }
+}
+
+/// `outer/inner/request`.
+pub fn full_name(e: store.Entry, folders: Vec<store.Folder>) -> str {
+    let out = e.request.title()
+    for f in app.folder_chain(folders, e.folder_id) { out = "${f.name}/$out" }
+    out
+}
+
+/// `812 ms`, `1.24 s`.
+pub fn show_time(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1 { return "${ns / 1000} µs" }
+    if ms < 1000 { return "$ms ms" }
+    let out: str = ""
+    out.push_f64(ns.to_f64() / 1_000_000_000.0, 2)
+    "$out s"
+}
+
+/// `512 B`, `4.1 KB`.
+pub fn show_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let out: str = ""
+    if bytes < 1_048_576 {
+        out.push_f64(bytes.to_f64() / 1024.0, 1)
+        return "$out KB"
+    }
+    out.push_f64(bytes.to_f64() / 1_048_576.0, 1)
+    "$out MB"
+}
+
+test "times and sizes read well" {
+    assert app.show_time(1_500) == "1 µs" && app.show_time(812_400_000) == "812 ms" && app.show_time(1_240_000_000) == "1.24 s"
+    assert app.show_size(512) == "512 B" && app.show_size(4_200) == "4.1 KB" && app.show_size(5_242_880) == "5.0 MB"
+}

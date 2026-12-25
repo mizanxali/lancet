@@ -2,7 +2,7 @@
 namespace gui
 
 /// How many sends and streams can run at once.
-const WORKERS: u64 = 6
+const WORKERS: u64 = 16
 
 /// One job on its way to a worker, with the means to stop and steer it.
 linear struct Task {
@@ -40,7 +40,7 @@ pub fn main() -> u8 {
             }
         } catch {
             std.sys.IoError { path, kind } => complain("$path: ${std.text.show(kind)}")
-            _e => complain("The database couldn't be opened. Is another copy of Lancet busy with it?")
+            e => complain(app.database_problem(e))
         }
     }
 }
@@ -163,7 +163,8 @@ pub fn run(move s: gui.State, stage: gui.Stage) -> u8
         crew.drain_with { move t => t.join_ok() }
     }
     tasks.close_drain { move t => drop_task(move t) }
-    gui.save_tab(mut s) ?? ()
+    // Whatever was typed in the last moments hasn't been saved yet.
+    gui.update(mut s, .Save, mut ui.Cmds.new())
     0
 }
 

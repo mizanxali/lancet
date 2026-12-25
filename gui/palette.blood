@@ -1,7 +1,6 @@
 /// Colours, and the command palette's list.
 namespace gui
 
-@derive(Copy)
 pub struct Palette {
     pub bg: ui.Color
     pub side: ui.Color

@@ -7,7 +7,8 @@ pub const VERSION: str = "0.1.0"
 pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? "."
     let dir = "$home/Library/Application Support/lancet"
-    std.sys.Fs.make_dir_all(dir)?
+    // History can hold private responses, so only this account may look inside.
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     dir
 }
 
@@ -107,5 +108,14 @@ test "the database is copied aside before its tables change" {
         provide { sql.sqlite.Open("$path.backup", app.open_options()) } {
             assert sql"SELECT name FROM request".scalar<str>()? == "Kept"
         }
+    }
+}
+
+/// What went wrong with the database, in words.
+pub fn database_problem(e: sql.Error) -> str {
+    match e {
+        .Busy | .Timeout => "The database is busy. Try again in a moment."
+        .MigrationMismatch { .. } => "This database was made by a different version of Lancet."
+        _ => "The database couldn't be read or written."
     }
 }

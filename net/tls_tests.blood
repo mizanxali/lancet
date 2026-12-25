@@ -1,18 +1,20 @@
 /// Custom certificate authorities, against a TLS 1.3 server on this machine.
 namespace net
 
-/// Serves one TLS connection with the fixture certificate.
-priv fn serve_tls_once(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    try {
-        let id = tls.ServerIdentity.from_pem(std.sys.Fs.read("net/fixtures/server.pem")?, std.sys.Fs.read("net/fixtures/server.key")?, ["localhost"])?
-        let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], alpn: ["http/1.1"] })?
-        defer server.close()
-        let fd = std.sys.Net.accept(listener)?
-        match http.accept_tls(move fd, server, http.H2Config {}, std.sys.Clock.now() + 3_000_000_000)? {
-            .Http1(peer) => peer.serve(mut http.PreparedReply.new(200, "text/plain", std.bytes.Bytes.from_vec(std.bytes.of_str("secure"))), http.Config {})?
-            .Http2(peer) => peer.close()
-        }
-    } catch { _ => {} }
+/// Serves one TLS connection with the fixture certificate. False if the client backed out.
+priv fn serve_tls_once(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let chain = std.sys.Fs.read("net/fixtures/server.pem") ?? return false
+    let key = std.sys.Fs.read("net/fixtures/server.key") ?? return false
+    let id = tls.ServerIdentity.from_pem(chain, key, ["localhost"]) ?? return false
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move id], alpn: ["http/1.1"] }) ?? return false
+    defer server.close()
+    let fd = std.sys.Net.accept(listener) ?? return false
+    let peer = http.accept_tls(move fd, server, http.H2Config {}, std.sys.Clock.now() + 3_000_000_000) ?? return false
+    match move peer {
+        .Http1(plain) => plain.serve(mut http.PreparedReply.new(200, "text/plain", std.bytes.Bytes.from_vec(std.bytes.of_str("secure"))), http.Config {}) ?? return false
+        .Http2(other) => other.close()
+    }
+    true
 }
 
 priv fn fetch_tls() -> net.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, net.Engine } fails { std.sys.IoError } {

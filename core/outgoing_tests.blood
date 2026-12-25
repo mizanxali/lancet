@@ -24,6 +24,7 @@ test "a missing scheme becomes http for local hosts and https for others" {
         ("[::1]:80/", "http://[::1]:80/"),
         ("api.test/a b", "https://api.test/a%20b"),
         ("http://api.test/%20", "http://api.test/%20"),
+        ("bücher.de:81/ü", "https://xn--bcher-kva.de:81/%C3%BC"),
     ] { assert core.finish_url(c.0, .Http) == c.1 }
     assert core.finish_url("localhost:1/ws", .WebSocket) == "ws://localhost:1/ws"
     assert core.finish_url("https://a.test/ws", .WebSocket) == "wss://a.test/ws"

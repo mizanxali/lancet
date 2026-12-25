@@ -41,14 +41,11 @@ pub fn say(mut s: gui.State, text: str, mut cmds: ui.Cmds<gui.Msg>) {
 pub fn update(mut s: gui.State, move msg: gui.Msg, mut cmds: ui.Cmds<gui.Msg>)
     needs { sql.Db, net.Engine, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try { act(mut s, move msg, mut cmds)? } catch {
-        sql.Error.Busy => gui.say(mut s, "The database is busy. Try that again.", mut cmds)
         std.sys.IoError { path, kind } => gui.say(mut s, "$path: ${std.text.show(kind)}", mut cmds)
         ui.desktop.CredentialError.AccessDenied => gui.say(mut s, "The Keychain refused access.", mut cmds)
         ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret
             | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => gui.say(mut s, "The Keychain couldn't do that.", mut cmds)
-        sql.Error.Connection | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
-            | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
-            | sql.Error.Usage | sql.Error.Internal => gui.say(mut s, "The database couldn't be read or written.", mut cmds)
+        e => gui.say(mut s, app.database_problem(e), mut cmds)
     }
 }
 
@@ -345,7 +342,7 @@ priv fn close_tab(mut s: gui.State, at: u64) needs { sql.Db, std.sys.Clock } fai
     if s.tabs[at].ticket is .Some(ticket) { s.stops.push(ticket) }
     let id = s.tabs[at].request_id
     let blank = s.tabs[at].request == core.Request {}
-    let _ = try s.tabs.remove(at)
+    core.drop_at(mut s.tabs, at)
     if blank { store.delete_request(id)?; s.entries = store.requests(s.workspace)? }
     if s.active > at || s.active >= s.tabs.len() { s.active = if s.active == 0 { 0 } else { s.active - 1 } }
     gui.refit(mut s)
@@ -379,7 +376,7 @@ priv fn delete(mut s: gui.State, victim: gui.Victim) needs { sql.Db, std.sys.Clo
         let id = s.tabs[i].request_id
         if s.entries.any({ e => e.id == id }) { i += 1; continue }
         if s.tabs[i].ticket is .Some(ticket) { s.stops.push(ticket) }
-        let _ = try s.tabs.remove(i)
+        core.drop_at(mut s.tabs, i)
         if s.active > i { s.active -= 1 }
     }
     s.active = std.num.min(s.active, last_tab(s))
@@ -444,7 +441,7 @@ priv fn set_auth(mut a: core.Auth, slot: gui.Slot, move text: str) {
 
 /// Changes one row. The table always shows a blank row at the end; typing in it adds a pair.
 priv fn edit_pairs(mut pairs: Vec<core.Pair>, at: u64, edit: gui.PairEdit) {
-    if edit is .Remove { if at < pairs.len() { let _ = try pairs.remove(at) }; return }
+    if edit is .Remove { if at < pairs.len() { core.drop_at(mut pairs, at) }; return }
     if at >= pairs.len() {
         if edit is .Toggle | .Kind { return }
         pairs.push(core.Pair { name: "", value: "" })
@@ -482,7 +479,7 @@ priv fn edit_part(mut s: gui.State, at: u64, edit: gui.PairEdit) {
     if !s.has_tab() { return }
     let i = s.active
     let n = s.tabs[i].request.body.parts.len()
-    if edit is .Remove { if at < n { let _ = try s.tabs[i].request.body.parts.remove(at) }; return }
+    if edit is .Remove { if at < n { core.drop_at(mut s.tabs[i].request.body.parts, at) }; return }
     if at >= n {
         if edit is .Toggle { return }
         s.tabs[i].request.body.parts.push(core.Part { name: "", value: "" })
@@ -589,7 +586,8 @@ pub fn hear(mut s: gui.State, move news: gui.News, mut cmds: ui.Cmds<gui.Msg>) n
         .Done { outcome, response } => {
             s.tabs[i].ticket = .None
             if !outcome.problems.is_empty() { s.tabs[i].problems = outcome.problems.clone(); return }
-            if outcome.detail.failure is .Some(f) && f.kind == net.FailKind.Cancelled { return }
+            let cancelled = if outcome.detail.failure is .Some(f) { f.kind == net.FailKind.Cancelled } else { false }
+            if cancelled { return }
             s.tabs[i].response = move response
             s.tabs[i].outcome = .Some(move outcome)
             if i == s.active { gui.refit(mut s) }
@@ -629,7 +627,7 @@ pub fn hear(mut s: gui.State, move news: gui.News, mut cmds: ui.Cmds<gui.Msg>) n
             s.tabs[i].log.push(move line)
             // A busy stream would otherwise grow without end.
             if s.tabs[i].log.len() > 2_000 {
-                let _ = try s.tabs[i].log.remove(0)
+                core.drop_at(mut s.tabs[i].log, 0)
                 if s.tabs[i].picked is .Some(p) { s.tabs[i].picked = if p == 0 { .None } else { .Some(p - 1) } }
             }
         }
@@ -682,7 +680,7 @@ priv fn save_body(mut s: gui.State, mut cmds: ui.Cmds<gui.Msg>) needs { ui.deskt
     let name = if kind.contains("json") { "response.json" } else if kind.contains("html") { "response.html" } else if kind.contains("png") { "response.png" } else { "response.txt" }
     let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save response"), default_name: .Some(name) }) ?? .None
     if picked is .Some(path) {
-        std.sys.Fs.write(path, out.body.clone())?
+        std.sys.Fs.write(path, out.body)?
         gui.say(mut s, "Saved to $path", mut cmds)
     }
 }

@@ -14,7 +14,7 @@ pub fn request_pane(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Ge
             pair_table(mut v, "vars", .Vars, t.request.vars, "Variable", "Value", k)
             gui.words(mut v, "hint", "Only this request sees these. They win over its folder, environment and workspace.", 12.0, ui.FACE_REGULAR, k.p.faint)
         })
-        .Auth => scrolled(mut v, "auth", { mut v => auth_editor(mut v, t.request.auth, k) })
+        .Auth => scrolled(mut v, "auth", { mut v => auth_editor(mut v, t.request.auth, "Nothing is added. If the folder has its own auth, that is used.", k) })
         .Options => scrolled(mut v, "options", { mut v => options_editor(mut v, t, k) })
         .Body => if t.request.protocol is .GraphQl { graphql_editor(mut v, s, t, k) } else { body_editor(mut v, s, t, k) }
     }
@@ -75,32 +75,36 @@ pub fn check(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, k: gui.Loo
     v.describe(if on { ui.CHECKED } else { 0 }, label)
 }
 
+/// What a field is for, and what to show while it is empty.
+pub struct Prompt { pub label: str, pub hint: str }
+
 /// A labelled field, one per line.
-pub fn labelled(mut v: ui.View<gui.Msg>, key: str, label: str, value: str, hint: str, k: gui.Look, send: (move str) -> gui.Msg) {
+pub fn labelled(mut v: ui.View<gui.Msg>, key: str, prompt: gui.Prompt, value: str, k: gui.Look, send: (move str) -> gui.Msg) {
     v.row("$key-line", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        gui.short_words(mut v, "label", label, .Fixed(96.0), 12.5, ui.FACE_REGULAR, k.p.muted)
-        gui.entry(mut v, key, hint, value, .Fill, k, ui.FACE_MONO, send)
+        gui.short_words(mut v, "label", prompt.label, .Fixed(96.0), 12.5, ui.FACE_REGULAR, k.p.muted)
+        gui.entry(mut v, key, prompt.hint, value, .Fill, k, ui.FACE_MONO, send)
     }
 }
 
-pub fn auth_editor(mut v: ui.View<gui.Msg>, a: core.Auth, k: gui.Look) {
+/// `none` explains what choosing no auth means here.
+pub fn auth_editor(mut v: ui.View<gui.Msg>, a: core.Auth, none: str, k: gui.Look) {
     v.row("kinds", ui.Box { gap: 2.0, align: .Center }) { mut v =>
         for i in 0..core.AUTH_KINDS.len() { gui.quiet_button(mut v, "k$i", core.AUTH_KINDS[i].label(), a.kind == core.AUTH_KINDS[i], k, .SetAuthKind(i)) }
     }
     match a.kind {
-        .None => gui.words(mut v, "hint", "Nothing is added. If the folder has its own auth, that is used.", 12.5, ui.FACE_REGULAR, k.p.faint)
+        .None => gui.words(mut v, "hint", none, 12.5, ui.FACE_REGULAR, k.p.faint)
         .Basic => {
-            labelled(mut v, "user", "User name", a.user, "ada or {{user}}", k, { move x => .SetSlot { slot: .User, text: move x } })
-            labelled(mut v, "password", "Password", a.password, "{{password}}", k, { move x => .SetSlot { slot: .Password, text: move x } })
+            labelled(mut v, "user", gui.Prompt { label: "User name", hint: "ada or {{user}}" }, a.user, k, { move x => .SetSlot { slot: .User, text: move x } })
+            labelled(mut v, "password", gui.Prompt { label: "Password", hint: "{{password}}" }, a.password, k, { move x => .SetSlot { slot: .Password, text: move x } })
             advice(mut v, a.password, k)
         }
         .Bearer => {
-            labelled(mut v, "token", "Token", a.token, "{{token}} or {{response(\"Login\", \"$$.token\", \"if_missing\")}}", k, { move x => .SetSlot { slot: .Token, text: move x } })
+            labelled(mut v, "token", gui.Prompt { label: "Token", hint: "{{token}} or {{response(\"Login\", \"$$.token\", \"if_missing\")}}" }, a.token, k, { move x => .SetSlot { slot: .Token, text: move x } })
             advice(mut v, a.token, k)
         }
         .ApiKey => {
-            labelled(mut v, "key_name", "Name", a.key_name, "X-API-Key", k, { move x => .SetSlot { slot: .KeyName, text: move x } })
-            labelled(mut v, "key_value", "Value", a.key_value, "{{api_key}}", k, { move x => .SetSlot { slot: .KeyValue, text: move x } })
+            labelled(mut v, "key_name", gui.Prompt { label: "Name", hint: "X-API-Key" }, a.key_name, k, { move x => .SetSlot { slot: .KeyName, text: move x } })
+            labelled(mut v, "key_value", gui.Prompt { label: "Value", hint: "{{api_key}}" }, a.key_value, k, { move x => .SetSlot { slot: .KeyValue, text: move x } })
             flag(mut v, "in_query", "Send it in the URL instead of a header", a.key_in_query, .KeyInQuery, k)
             advice(mut v, a.key_value, k)
         }
@@ -122,8 +126,8 @@ priv fn flag(mut v: ui.View<gui.Msg>, key: str, label: str, on: bool, which: gui
 
 priv fn options_editor(mut v: ui.View<gui.Msg>, t: gui.Tab, k: gui.Look) {
     let o = t.request.options
-    labelled(mut v, "name", "Name", t.request.name, t.request.title(), k, { move x => .SetSlot { slot: .Name, text: move x } })
-    labelled(mut v, "timeout", "Timeout (ms)", if o.timeout_ms == 0 { "" } else { "${o.timeout_ms}" }, "No limit", k, { move x => .SetSlot { slot: .Timeout, text: move x } })
+    labelled(mut v, "name", gui.Prompt { label: "Name", hint: t.request.title() }, t.request.name, k, { move x => .SetSlot { slot: .Name, text: move x } })
+    labelled(mut v, "timeout", gui.Prompt { label: "Timeout (ms)", hint: "No limit" }, if o.timeout_ms == 0 { "" } else { "${o.timeout_ms}" }, k, { move x => .SetSlot { slot: .Timeout, text: move x } })
     flag(mut v, "redirects", "Follow redirects", o.follow_redirects, .FollowRedirects, k)
     flag(mut v, "history", "Keep responses in history", o.keep_history, .KeepHistory, k)
 }

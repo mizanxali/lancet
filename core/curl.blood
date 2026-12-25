@@ -160,7 +160,7 @@ pub fn unfold_curl(text: str) -> str {
 
 pub fn parse_curl(text: str) -> core.Curl fails { core.CurlError } {
     let words = core.split_shell(text)?
-    if !words.is_empty() && (words[0] == "$$" || words[0] == "%") { let _ = try words.remove(0) }
+    if !words.is_empty() && (words[0] == "$$" || words[0] == "%") { core.drop_at(mut words, 0) }
     if words.is_empty() || core.file_name(words[0]) != "curl" { fail core.CurlError { message: "this doesn't start with curl" } }
     let r = core.Request.get("")
     r.options.follow_redirects = false

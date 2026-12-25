@@ -107,6 +107,7 @@ pub fn icon_button(mut v: ui.View<gui.Msg>, key: str, label: str, symbol: str, k
     v.describe(0, label)
 }
 
+@derive(Copy)
 pub enum Weight { Primary, Secondary, Danger }
 
 pub fn main_button(mut v: ui.View<gui.Msg>, key: str, label: str, weight: gui.Weight, k: Look, move msg: gui.Msg) {
@@ -262,7 +263,8 @@ priv fn both_panes(mut v: ui.View<gui.Msg>, s: gui.State, t: gui.Tab, g: gui.Geo
 
 priv fn menu_layer(mut v: ui.View<gui.Msg>, s: gui.State, menu: gui.Menu, k: Look) {
     let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
-    v.button_box("menu_shade", "", .Fill, .Fill, shade, .CloseMenu)
+    v.rect("menu_shade", ui.Box { h: .Fill, style: shade })
+    v.on_click(.CloseMenu)
     v.describe(0, "Close menu")
     let items: Vec<(str, bool, gui.Msg)> = []
     let x: f32 = SIDEBAR + PAD
@@ -301,8 +303,7 @@ priv fn menu_layer(mut v: ui.View<gui.Msg>, s: gui.State, menu: gui.Menu, k: Loo
             }
         }
     }
-    let place = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("menu_at", ui.Box { w: .Hug, h: .Hug, style: place, pad: ui.Insets { left: x, top: y } }) { mut v =>
+    v.col("menu_at", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { overlay: true, blocks_input: false }), pad: ui.Insets { left: x, top: y } }) { mut v =>
         let card = v.style(ui.Style { overlay: true, bg: .Some(k.p.panel), border_w: 1.0, border: .Some(k.p.line), radius: 9.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.28 })
         v.col("menu", ui.Box { w: .Fixed(224.0), style: card, pad: ui.Insets.all(5.0), gap: 1.0 }) { mut v =>
             for i in 0..items.len() {
@@ -318,8 +319,7 @@ priv fn menu_layer(mut v: ui.View<gui.Msg>, s: gui.State, menu: gui.Menu, k: Loo
 }
 
 priv fn notice(mut v: ui.View<gui.Msg>, s: gui.State, k: Look) {
-    let place = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("notice_at", ui.Box { h: .Fill, align: .Center, justify: .End, style: place, pad: ui.Insets { bottom: 22.0 } }) { mut v =>
+    v.col("notice_at", ui.Box { h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { overlay: true, blocks_input: false }), pad: ui.Insets { bottom: 22.0 } }) { mut v =>
         let st = v.style(ui.Style { overlay: true, bg: .Some(k.p.text), color: .Some(k.p.bg), radius: 8.0, pad: ui.Insets.xy(14.0, 8.0), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
         v.text("notice", s.notice, st)
     }

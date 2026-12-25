@@ -131,6 +131,7 @@ pub fn finish_url(url: str, protocol: core.Protocol) -> str {
         if text.starts_with("https://") { text = "wss://${core.strip_scheme(text)}" }
         if text.starts_with("http://") { text = "ws://${core.strip_scheme(text)}" }
     }
+    text = ascii_host(text)
     let end = text.find("#") ?? text.len()
     let out = std.bytes.Bytes.with_capacity(end)
     for i in 0..end {
@@ -139,6 +140,17 @@ pub fn finish_url(url: str, protocol: core.Protocol) -> str {
         if ok { out.push_byte(c) } else { push_escape(mut out, c) }
     }
     out.to_str() ?? ""
+}
+
+/// Rewrites an international host name the way DNS wants it: `bücher.de` is `xn--bcher-kva.de`.
+priv fn ascii_host(url: str) -> str {
+    let host = host_of(url)
+    let plain = true
+    for i in 0..host.len() { if host.byte(i) >= 128 { plain = false } }
+    if plain { return url.clone() }
+    let ascii = std.url.domain_to_ascii(host) ?? return url.clone()
+    let at = url.find(host) ?? return url.clone()
+    "${url[..at]}$ascii${url[at + host.len()..]}"
 }
 
 priv fn push_escape(mut out: std.bytes.Bytes, c: u8) {

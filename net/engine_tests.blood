@@ -226,3 +226,30 @@ test "a WebSocket survives silence, sends what it is given and reports the close
         commands.release()
     }
 }
+
+test "sixteen waiting requests don't hold each other up" {
+    provide { Real } {
+        // Accepts connections in its backlog and never answers.
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let o = request("GET", "http://127.0.0.1:$port/")
+        o.options.timeout_ms = 400
+        let started = std.sys.Clock.now()
+        let finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let waiting: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..16u64 {
+                waiting.push_linear(fork {
+                    let x = net.Engine.send(o, [], net.SendOptions {}, cancel)
+                    if x.failure is .Some(f) && f.kind == .Timeout { let _ = finished.fetch_add(1, .AcqRel) }
+                })
+            }
+            waiting.drain_with { move t => t.join_ok() }
+        }
+        assert finished.load(.Acquire) == 16
+        assert std.sys.Clock.now() - started < 1_200_000_000
+    }
+}

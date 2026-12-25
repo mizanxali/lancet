@@ -28,13 +28,15 @@ const END: str = "-----END CERTIFICATE-----"
 /// Every certificate in PEM text, decoded.
 pub fn pem_certificates(text: str) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
+    // A damaged certificate can't be trusted, but the ones around it still can.
+    let skipped: u64 = 0
     let at: u64 = 0
     loop {
         let begin = text.find_from(BEGIN, at) ?? break
         let from = begin + BEGIN.len()
         let end = text.find_from(END, from) ?? break
         let packed = core.cut(text, from, end).replace("\n", "").replace("\r", "").replace(" ", "")
-        try { out.push(std.enc.base64_decode_vec(packed, .Standard)?) } catch { std.Malformed { .. } => {} }
+        try { out.push(std.enc.base64_decode_vec(packed, .Standard)?) } catch { std.Malformed { .. } => skipped += 1 }
         at = end + END.len()
     }
     out

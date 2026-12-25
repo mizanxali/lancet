@@ -82,8 +82,9 @@ pub fn delete_variable(v: store.Variable) needs { sql.Db, ui.desktop.CredentialH
 }
 
 priv fn forget(v: store.Variable) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    try { ui.desktop.CredentialHost.delete(app.KEYCHAIN, v.account)? } catch {
-        ui.desktop.CredentialError.NotFound => {}
+    // Nothing to forget is as good as forgotten.
+    let _had_one = try { ui.desktop.CredentialHost.delete(app.KEYCHAIN, v.account)?; true } catch {
+        ui.desktop.CredentialError.NotFound => false
         _ => ?
     }
 }

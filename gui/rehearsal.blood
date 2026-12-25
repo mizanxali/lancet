@@ -46,6 +46,7 @@ priv fn script(server: str) -> Vec<Step> {
     ]
 }
 
+@derive(Copy)
 struct Progress { at: u64 = 0, hold: u64 = 3, until: u64 = 0 }
 
 /// Goes through the script one step at a time.

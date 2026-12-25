@@ -209,7 +209,9 @@ pub fn decompress(encoding: str, move body: Vec<u8>, max: u64) -> (Vec<u8>, str)
         let next: Option<Vec<u8>> = if name == "br" {
             try { .Some(brotli.decompress(out, max)?) } catch { brotli.Error.Truncated | brotli.Error.InvalidStream | brotli.Error.OutputTooLarge | brotli.Error.TrailingGarbage => .None }
         } else {
-            try { .Some(http.decode_content(name, out, max)?) } catch { _e => .None }
+            try { .Some(http.decode_content(name, out, max)?) } catch {
+                http.ResponseError.Status | http.ResponseError.BodyTooLarge { .. } | http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => .None
+            }
         }
         if move next is .Some(plain) { out = move plain } else {
             return (out, "The body says it is $name-compressed but couldn't be decompressed within the size limit, so it is shown as sent.")

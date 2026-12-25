@@ -3,7 +3,8 @@ namespace gui
 
 pub fn panel_layer(mut v: ui.View<gui.Msg>, s: gui.State, k: gui.Look) {
     let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.42)) })
-    v.button_box("shade", "", .Fill, .Fill, shade, .Dismiss)
+    v.rect("shade", ui.Box { h: .Fill, style: shade })
+    v.on_click(.Dismiss)
     v.describe(0, "Close")
     let (w, h): (f32, ui.Sizing) = match s.panel {
         .Palette => (540.0, .Hug)
@@ -115,9 +116,9 @@ priv fn folder_panel(mut v: ui.View<gui.Msg>, s: gui.State, id: i64, k: gui.Look
     title_bar(mut v, "Folder", k)
     let .Some(f) = s.folder else { return }
     v.scroll("content", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        gui.labelled(mut v, "name", "Name", f.name, "Name", k, { move x => .SetSlot { slot: .Name, text: move x } })
+        gui.labelled(mut v, "name", gui.Prompt { label: "Name", hint: "Name" }, f.name, k, { move x => .SetSlot { slot: .Name, text: move x } })
         gui.words(mut v, "auth_title", "Auth for requests that have none", 12.5, ui.FACE_SEMIBOLD, k.p.muted)
-        gui.auth_editor(mut v, f.shared.auth, k)
+        gui.auth_editor(mut v, f.shared.auth, "Requests inside send no auth unless they set their own.", k)
         gui.words(mut v, "headers_title", "Headers added to every request inside", 12.5, ui.FACE_SEMIBOLD, k.p.muted)
         gui.pair_table(mut v, "headers", .FolderHeaders, f.shared.headers, "Header", "Value", k)
         gui.words(mut v, "vars_title", "Variables", 12.5, ui.FACE_SEMIBOLD, k.p.muted)

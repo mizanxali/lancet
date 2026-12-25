@@ -9,8 +9,7 @@ pub fn work(tasks: std.sync.Channel<Task>, news: std.sync.Channel<gui.News>, rin
         let Task { ticket, job, secrets, cancel, commands } = move task
         let report = provide { app.HeldSecrets(secrets) } {
             try { perform(ticket, job, cancel, commands, news, ring)? } catch {
-                sql.Error.Busy => gui.Report.Failed("The database is busy. Try again in a moment.")
-                _e => gui.Report.Failed("The database couldn't be read or written.")
+                e => gui.Report.Failed(app.database_problem(e))
             }
         }
         tell(news, ring, ticket, move report)

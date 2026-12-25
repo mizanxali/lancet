@@ -1,0 +1,123 @@
+/// Working out which variables, headers and auth a request sees.
+namespace app
+
+pub const KEYCHAIN: str = "lancet"
+
+/// Where a request sits and which environment is chosen.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub workspace: i64
+    pub folder: Option<i64> = .None
+    pub environment: Option<i64> = .None
+}
+
+/// The folders around `folder`, nearest first.
+pub fn folder_chain(folders: Vec<store.Folder>, folder: Option<i64>) -> Vec<store.Folder> {
+    let out: Vec<store.Folder> = []
+    let next = folder
+    // The bound guards against a damaged tree that points back at itself.
+    while next is .Some(id) && out.len() < 64 {
+        let i = folders.find_index({ f => f.id == id }) ?? break
+        out.push(folders[i].clone())
+        next = folders[i].parent_id
+    }
+    out
+}
+
+/// `r` with the headers and auth its folders share. The request's own always win, then the
+/// nearest folder's.
+pub fn with_shared(r: core.Request, chain: Vec<store.Folder>) -> core.Request {
+    let out = r.clone()
+    for f in chain {
+        for h in f.shared.headers {
+            if h.enabled && !h.name.is_empty() { core.add_missing(mut out.headers, h.name, h.value) }
+        }
+        if out.auth.kind is .None { out.auth = f.shared.auth.clone() }
+    }
+    out
+}
+
+/// Every variable `r` can use, first match first: its own, its folders', the environment's,
+/// the workspace's. Secrets are read from the Keychain.
+pub fn variables(r: core.Request, chain: Vec<store.Folder>, place: app.Place) -> Vec<core.Var>
+    needs { sql.Db, ui.desktop.CredentialHost } fails { sql.Error } {
+    let out: Vec<core.Var> = []
+    add_pairs(mut out, r.vars)
+    for f in chain { add_pairs(mut out, f.shared.vars) }
+    let all = store.variables(place.workspace)?
+    if place.environment is .Some(env) {
+        for v in all { if v.enabled && v.environment_id == .Some(env) { out.push(loaded(v)) } }
+    }
+    for v in all { if v.enabled && v.environment_id is .None { out.push(loaded(v)) } }
+    out
+}
+
+priv fn add_pairs(mut out: Vec<core.Var>, pairs: Vec<core.Pair>) {
+    for p in pairs { if p.enabled && !p.name.is_empty() { out.push(core.Var { name: p.name.clone(), value: p.value.clone() }) } }
+}
+
+priv fn loaded(v: store.Variable) -> core.Var needs { ui.desktop.CredentialHost } {
+    let value = if v.secret { secret_value(v) ?? "" } else { v.value.clone() }
+    core.Var { name: v.name.clone(), value: move value, secret: v.secret }
+}
+
+/// A secret variable's value, or `None` if the Keychain has none or won't say.
+pub fn secret_value(v: store.Variable) -> Option<str> needs { ui.desktop.CredentialHost } {
+    let bytes = ui.desktop.CredentialHost.get(app.KEYCHAIN, v.account()) ?? return .None
+    try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Saves a variable, putting a secret's value in the Keychain and taking it out again when the
+/// variable stops being secret.
+pub fn save_variable(v: store.Variable) needs { sql.Db, ui.desktop.CredentialHost } fails { sql.Error, ui.desktop.CredentialError } {
+    if v.secret {
+        if v.value.is_empty() { forget(v)? } else { ui.desktop.CredentialHost.set(app.KEYCHAIN, v.account(), std.bytes.of_str(v.value))? }
+    } else { forget(v)? }
+    store.save_variable(v)?
+}
+
+pub fn delete_variable(v: store.Variable) needs { sql.Db, ui.desktop.CredentialHost } fails { sql.Error, ui.desktop.CredentialError } {
+    forget(v)?
+    store.delete_variable(v.id)?
+}
+
+priv fn forget(v: store.Variable) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    try { ui.desktop.CredentialHost.delete(app.KEYCHAIN, v.account())? } catch {
+        ui.desktop.CredentialError.NotFound => {}
+        _ => ?
+    }
+}
+
+/// Replaces secrets wherever they turn up in what was sent.
+pub struct Masker { priv secrets: Vec<str> }
+
+pub fn Masker.new(vars: Vec<core.Var>, r: core.Request) -> app.Masker {
+    let secrets: Vec<str> = []
+    for v in vars {
+        if !v.secret || v.value.is_empty() { continue }
+        core.push_unique(mut secrets, v.value)
+        let percent: str = ""
+        std.enc.push_percent(mut percent, v.value, .Component)
+        core.push_unique(mut secrets, percent)
+        let form: str = ""
+        std.url.encode_form(mut form, v.value)
+        core.push_unique(mut secrets, form)
+        let json = std.json.encode(v.value)
+        core.push_unique(mut secrets, core.cut(json, 1, json.len() - 1))
+    }
+    if r.auth.kind is .Basic {
+        // Base64 hides the password from the search above, so mask the pair it is part of.
+        let resolver = core.Resolver.new(vars, Map.new())
+        let pair = "${resolver.fill(r.auth.user)}:${resolver.fill(r.auth.password)}"
+        for s in secrets { if pair.contains(s) { core.push_unique(mut secrets, std.enc.base64_str(pair, .Standard)); break } }
+    }
+    // Longest first, so a secret inside another doesn't leave the rest of it behind.
+    secrets.sort_by { a, b => b.len().cmp(a.len()) }
+    app.Masker { secrets: move secrets }
+}
+
+pub fn Masker.mask(m: app.Masker, text: str) -> str {
+    let out = text.clone()
+    for s in m.secrets { if out.contains(s) { out = out.replace(s, core.MASK) } }
+    out
+}

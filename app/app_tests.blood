@@ -1,0 +1,139 @@
+namespace app
+
+/// Answers from a list of URL endings, and counts what it was asked.
+priv service Asked { fn urls() -> Vec<str> }
+
+priv layer FakeNet(replies: Vec<(str, u16, str)>): net.Engine, Asked {
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn urls() -> Vec<str> { std.sync.Shared.with_mutex(asked, { v => v.clone() }) }
+
+    fn send(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource) -> net.Exchange {
+        std.sync.Shared.with_mutex(asked, { mut v => v.push("${o.method} ${o.url}") })
+        for r in replies {
+            if !o.url.ends_with(r.0) { continue }
+            let sent = o.headers.clone()
+            let hop = net.Hop { method: o.method.clone(), url: o.url.clone(), sent: move sent, status: r.1, headers: [core.Pair.of("X-Id", "h1")] }
+            return net.Exchange { hops: [move hop], body: std.bytes.of_str(r.2) }
+        }
+        net.Exchange { failure: .Some(net.fault(.Refused, "nothing there")) }
+    }
+
+    fn listen(o: core.Outgoing, body: Vec<u8>, options: net.SendOptions, cancel: std.tasks.CancelSource, events: std.sync.Sink<net.StreamEvent>) {}
+
+    fn converse(o: core.Outgoing, options: net.SendOptions, cancel: std.tasks.CancelSource, commands: std.sync.Channel<net.StreamCommand>, events: std.sync.Sink<net.StreamEvent>) {}
+}
+
+priv bundle Fakes = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, sql.sqlite.Memory, ui.desktop.CredentialHost.Memory }
+
+priv fn go(ws: i64, r: core.Request) -> app.Outcome
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    app.send(app.Context { place: app.Place { workspace: ws } }, r, cancel)?
+}
+
+test "a login feeds its token to the next request, once" {
+    provide { Fakes, FakeNet([("/login", 200, r#"{"token":"t-1"}"#), ("/me", 200, "ok")]) } {
+        let ws = store.prepare()?
+        let login = store.add_request(ws, .None, core.Request { name: "Login", method: "POST", url: "a.test/login" })?
+        let me = core.Request.get("a.test/me")
+        me.auth = core.Auth { kind: .Bearer, token: r#"{{response("Login", "$.token", "if_missing")}}"# }
+        for _ in 0..2u64 {
+            let out = go(ws, me)?
+            assert out.problems.is_empty() && out.past.status == 200
+            assert core.find_pair(out.detail.hops[0].sent, "Authorization") == .Some("Bearer t-1")
+        }
+        assert Asked.urls() == ["POST https://a.test/login", "GET https://a.test/me", "GET https://a.test/me"]
+        assert store.past_of_request(login)?.len() == 1
+        me.auth.token = r#"{{response("Login", "header.x-id", "always")}}{{response("Login", "status", "always")}}"#
+        assert core.find_pair(go(ws, me)?.detail.hops[0].sent, "Authorization") == .Some("Bearer h1200")
+        assert store.past_of_request(login)?.len() == 2
+    }
+}
+
+test "requests that wait for each other are refused, with the circle" {
+    provide { Fakes, FakeNet([]) } {
+        let ws = store.prepare()?
+        let a = core.Request { name: "A", url: r#"a.test/{{response("B", "$.x", "always")}}"# }
+        let _ = store.add_request(ws, .None, a)?
+        let _ = store.add_request(ws, .None, core.Request { name: "B", url: r#"b.test/{{response("A", "$.x", "always")}}"# })?
+        let out = go(ws, a)?
+        assert out.problems.len() == 1 && out.problems[0].contains("circle: ")
+        assert Asked.urls().is_empty()
+    }
+}
+
+test "what is missing is listed and nothing is sent" {
+    provide { Fakes, FakeNet([]) } {
+        let ws = store.prepare()?
+        let out = go(ws, core.Request.get(r#"{{host}}/{{response("Nope", "$.x")}}"#))?
+        assert out.problems == ["No request is called \"Nope\"", "No variable is called \"host\""]
+        assert Asked.urls().is_empty() && store.past(ws, 5)?.is_empty()
+    }
+}
+
+test "secrets are sent but never stored" {
+    provide { Fakes, FakeNet([("", 200, "ok")]) } {
+        let ws = store.prepare()?
+        let env = store.add_environment(ws, "Local")?
+        let id = store.add_variable(ws, .Some(env), "pw", "", true)?
+        app.save_variable(store.Variable { id, environment_id: .Some(env), name: "pw", value: "p&ss w", secret: true, enabled: true })?
+        let r = core.Request {
+            method: "POST", url: "a.test/{{pw}}"
+            params: [core.Pair.of("k", "{{pw}}")]
+            headers: [core.Pair.of("X-Key", "{{pw}}")]
+            body: core.Body { kind: .Form, form: [core.Pair.of("p", "{{pw}}")] }
+            auth: core.Auth { kind: .Basic, user: "ada", password: "{{pw}}" }
+        }
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let out = app.send(app.Context { place: app.Place { workspace: ws, environment: .Some(env) } }, r, cancel)?
+        assert out.problems.is_empty() && Asked.urls()[0].contains("p%26ss%20w")
+        let saved = store.past_detail(out.past.id)?
+        assert saved is .Some(d) && d.0.contains(core.MASK)
+        for leak in ["p&ss w", "p%26ss%20w", "p%26ss+w", std.enc.base64_str("ada:p&ss w", .Standard)] {
+            assert saved is .Some(d) && !d.0.contains(leak)
+            assert !out.past.url.contains(leak)
+        }
+    }
+}
+
+priv fn shared(name: str, token: str) -> store.Shared {
+    store.Shared {
+        headers: [core.Pair.of("X-From", name)]
+        auth: core.Auth { kind: .Bearer, token: token.clone() }
+        vars: [core.Pair.of("v", name), core.Pair.of("only_$name", "1")]
+    }
+}
+
+test "folders share headers, auth and variables, and the nearest wins" {
+    provide { Fakes, FakeNet([("", 200, "")]) } {
+        let ws = store.prepare()?
+        let outer = store.add_folder(ws, .None, "outer")?
+        let inner = store.add_folder(ws, .Some(outer), "inner")?
+        store.save_folder(store.Folder { id: outer, parent_id: .None, name: "outer", sort: 0, shared: shared("outer", "o") })?
+        store.save_folder(store.Folder { id: inner, parent_id: .Some(outer), name: "inner", sort: 0, shared: shared("inner", "i") })?
+        let _ = store.add_variable(ws, .None, "v", "workspace", false)?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let ctx = app.Context { place: app.Place { workspace: ws, folder: .Some(inner) } }
+        let ready = app.prepare(ctx, core.Request.get("a.test/{{v}}{{only_outer}}"), cancel)?
+        assert ready.outgoing.url == "https://a.test/inner1"
+        assert core.find_pair(ready.outgoing.headers, "X-From") == .Some("inner")
+        assert core.find_pair(ready.outgoing.headers, "Authorization") == .Some("Bearer i")
+        let own = app.prepare(ctx, core.Request { url: "a.test/{{v}}", vars: [core.Pair.of("v", "own")] }, cancel)?
+        assert own.outgoing.url == "https://a.test/own"
+    }
+}
+
+test "a missing upload file is a problem, not a crash" {
+    provide { Fakes, FakeNet([("", 200, "")]) } {
+        let ws = store.prepare()?
+        let r = core.Request { method: "POST", url: "a.test", body: core.Body { kind: .File, file: "/nope.bin" } }
+        assert go(ws, r)?.problems == ["Can't read the file /nope.bin"]
+        std.sys.Fs.write("/nope.bin", [1, 2, 3])?
+        let out = go(ws, r)?
+        assert out.problems.is_empty() && core.find_pair(out.detail.hops[0].sent, "Content-Type") == .Some("application/octet-stream")
+    }
+}

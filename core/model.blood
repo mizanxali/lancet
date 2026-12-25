@@ -116,6 +116,8 @@ pub struct Request {
     pub body: core.Body = core.Body {}
     pub auth: core.Auth = core.Auth {}
     pub graphql: core.GraphQl = core.GraphQl {}
+    /// Variables only this request sees. They win over every other variable.
+    pub vars: Vec<core.Pair> = []
     pub options: core.Options = core.Options {}
 }
 

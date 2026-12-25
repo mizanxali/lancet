@@ -1,0 +1,228 @@
+/// The main use case: take a saved request, fill it in, send it and remember what happened.
+namespace app
+
+/// A request ready to go, or the reasons it isn't.
+pub struct Ready {
+    pub outgoing: core.Outgoing
+    pub body: Vec<u8>
+    /// The same request with secrets hidden, for showing and copying.
+    pub shown: core.Outgoing
+    pub masker: app.Masker
+    pub problems: Vec<str>
+}
+
+/// What history stores next to the body.
+@derive(std.Json, Eq, Show)
+pub struct Detail {
+    pub hops: Vec<net.Hop> = []
+    pub failure: Option<net.Failure> = .None
+    pub note: str = ""
+    pub truncated: bool = false
+    pub wire_len: u64 = 0
+    /// The body sent, secrets hidden and long ones cut short.
+    pub sent_body: str = ""
+}
+
+/// A finished send, as the app and the CLI show it.
+pub struct Outcome {
+    pub past: store.Past
+    pub detail: app.Detail
+    pub body: Vec<u8>
+    /// Set instead of everything else when the request couldn't be built.
+    pub problems: Vec<str> = []
+}
+
+pub fn Outcome.header(o: app.Outcome, name: str) -> str {
+    if o.detail.hops.is_empty() { return "" }
+    core.find_pair(o.detail.hops[o.detail.hops.len() - 1].headers, name) ?? ""
+}
+
+/// Loads a past exchange the way it looked when it arrived.
+pub fn reopen(p: store.Past) -> Option<app.Outcome> needs { sql.Db } fails { sql.Error } {
+    let saved = store.past_detail(p.id)? ?? return .None
+    .Some(app.Outcome {
+        past: p.clone()
+        detail: std.json.decode<app.Detail>(saved.0) ?? app.Detail {}
+        body: saved.1.clone()
+    })
+}
+
+/// Everything about one send that isn't the request itself.
+pub struct Context {
+    pub place: app.Place
+    /// The saved request being sent, if it is one. Its history grows.
+    pub request_id: Option<i64> = .None
+    /// Whether `response(...)` templates may send the requests they name.
+    pub may_send: bool = true
+    /// Names of the requests waiting for this one, to catch circles.
+    pub trail: Vec<str> = []
+}
+
+/// Fills in `r`. Sends the requests its templates depend on first, if the context allows it.
+pub fn prepare(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource) -> app.Ready
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    let chain = app.folder_chain(store.folders(ctx.place.workspace)?, ctx.place.folder)
+    let full = app.with_shared(r, chain)
+    let vars = app.variables(r, chain, ctx.place)?
+    let responses: Map<str, str> = Map.new()
+    let refreshed: Vec<str> = []
+    let problems: Vec<str> = []
+    let resolver = core.Resolver.new(vars, responses)
+    let outgoing = core.resolve(full, mut resolver)
+    // Filling in one response can reveal a template that needs another.
+    for _ in 0..16u64 {
+        if resolver.needed.is_empty() { break }
+        for source in resolver.needed {
+            let value = try { response_value(ctx, source, mut refreshed, cancel)? } catch {
+                app.Unavailable { why } => {
+                    core.push_unique(mut problems, why)
+                    ""
+                }
+                _ => ?
+            }
+            responses.insert(source.key(), value)
+        }
+        resolver = core.Resolver.new(vars, responses)
+        outgoing = core.resolve(full, mut resolver)
+    }
+    for p in resolver.problems() { core.push_unique(mut problems, p) }
+    if outgoing.url.is_empty() { core.push_unique(mut problems, "Enter a URL") }
+    if outgoing.protocol is .Http && !is_known_method(outgoing.method) { core.push_unique(mut problems, "\"${outgoing.method}\" isn't a method Lancet can send") }
+
+    let files: Map<str, Vec<u8>> = Map.new()
+    for path in outgoing.payload.files() {
+        try { files.insert(path.clone(), std.sys.Fs.read(expand_home(path))?) } catch {
+            std.sys.IoError { .. } => core.push_unique(mut problems, "Can't read the file $path")
+        }
+    }
+    let boundary = "lancet-${random_hex()}"
+    if outgoing.payload is .Multipart(_) {
+        core.set_pair(mut outgoing.headers, "Content-Type", "multipart/form-data; boundary=$boundary")
+    }
+    let masked = core.Resolver.new(vars, responses, true)
+    let shown = core.resolve(full, mut masked)
+    app.Ready { body: outgoing.payload.encode(files, boundary), outgoing: move outgoing, shown: move shown, masker: app.Masker.new(vars, full), problems: move problems }
+}
+
+priv fn is_known_method(method: str) -> bool {
+    for i in 0..method.len() {
+        let c = method.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_') { return false }
+    }
+    !method.is_empty()
+}
+
+priv fn random_hex() -> str needs { std.sys.Random } {
+    let out: str = ""
+    for b in std.sys.Random.bytes(12) ?? [] { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    out
+}
+
+/// `~/x` as a full path.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("~/") { return path.clone() }
+    let home = std.sys.Env.var("HOME") ?? return path.clone()
+    "$home/${path[2..]}"
+}
+
+@derive(Show)
+struct Unavailable { why: str }
+
+/// The value a `response(...)` template stands for.
+priv fn response_value(ctx: app.Context, source: core.Ref, mut refreshed: Vec<str>, cancel: std.tasks.CancelSource) -> str
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error, app.Unavailable } {
+    let name = source.request.clone()
+    let entries = store.requests(ctx.place.workspace)?
+    let i = entries.find_index({ e => e.request.title() == name }) ?? fail Unavailable { why: "No request is called \"$name\"" }
+    let entry = entries[i].clone()
+    let latest = last_success(entry.id)?
+    let send_now = !refreshed.contains(name) && match source.refresh {
+        .Never => false
+        .IfMissing => latest is .None
+        .Always => true
+    }
+    if send_now {
+        if ctx.trail.contains(name) || ctx.request_id == .Some(entry.id) {
+            fail Unavailable { why: "Requests wait for each other in a circle: ${std.text.join(ctx.trail, " -> ")}${if ctx.trail.is_empty() { "" } else { " -> " }}$name" }
+        }
+        if !ctx.may_send { return "‹$name ${source.path}›" }
+        let trail = ctx.trail.clone()
+        trail.push(name.clone())
+        let place = app.Place { folder: entry.folder_id, ..ctx.place }
+        let out = app.send(app.Context { place, request_id: .Some(entry.id), trail: move trail }, entry.request, cancel)?
+        refreshed.push(name.clone())
+        if !out.problems.is_empty() { fail Unavailable { why: "\"$name\" couldn't be sent: ${out.problems[0]}" } }
+        if out.detail.failure is .Some(f) { fail Unavailable { why: "\"$name\" failed: ${f.message}" } }
+        if out.past.status >= 400 { fail Unavailable { why: "\"$name\" answered ${out.past.status}, so there is no value to use" } }
+        return read_value(out, source, name)?
+    }
+    let .Some(past) = latest else { fail Unavailable { why: "Send \"$name\" first: it has no successful response to read ${source.path} from" } }
+    let .Some(out) = app.reopen(past)? else { fail Unavailable { why: "The last response of \"$name\" is gone. Send it again." } }
+    read_value(out, source, name)?
+}
+
+/// The newest response below 400, if any.
+priv fn last_success(request: i64) -> Option<store.Past> needs { sql.Db } fails { sql.Error } {
+    for p in store.past_of_request(request)? { if p.status > 0 && p.status < 400 && p.failure.is_empty() { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn read_value(out: app.Outcome, source: core.Ref, name: str) -> str fails { app.Unavailable } {
+    if source.path == "status" { return "${out.past.status}" }
+    if source.path == "body" { return std.text.from_utf8_lossy(out.body) }
+    if source.path.starts_with("header.") {
+        let header = core.cut(source.path, 7, source.path.len())
+        let value = out.header(header)
+        if value.is_empty() { fail Unavailable { why: "The response of \"$name\" has no $header header" } }
+        return value
+    }
+    try { core.read_json(out.body, source.path)? } catch { core.PathError { message } => fail Unavailable { why: "In the response of \"$name\": $message" } }
+}
+
+/// Fills in `r`, sends it, keeps its cookies and saves it to history.
+pub fn send(ctx: app.Context, r: core.Request, cancel: std.tasks.CancelSource) -> app.Outcome
+    needs { sql.Db, net.Engine, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error } {
+    let ready = app.prepare(ctx, r, cancel)?
+    let past = store.Past {
+        id: 0, request_id: ctx.request_id, at: std.sys.Clock.wall().ns, protocol: r.protocol.label()
+        method: ready.outgoing.method.clone(), url: ready.shown.url.clone(), status: 0, elapsed: 0, size: 0, failure: ""
+    }
+    if !ready.problems.is_empty() { return app.Outcome { past: move past, detail: app.Detail {}, body: [], problems: ready.problems.clone() } }
+    let options = net.SendOptions { cookies: app.cookie_lines(ctx.place.workspace)? }
+    let x = net.Engine.send(ready.outgoing, ready.body, options, cancel)
+    app.keep_cookies(ctx.place.workspace, x.cookies)?
+    past.status = x.status().to_i64()
+    past.elapsed = x.elapsed().to_i64()
+    past.size = x.body.len().to_i64()
+    if x.failure is .Some(f) { past.failure = f.message.clone() }
+    let detail = describe(x, ready)
+    let cancelled = x.failure is .Some(f) && f.kind == .Cancelled
+    if r.options.keep_history && !cancelled { past.id = store.add_past(ctx.place.workspace, past, std.json.encode(detail), x.body)? }
+    app.Outcome { past: move past, detail: move detail, body: x.body.clone() }
+}
+
+/// The part of an exchange worth keeping, with secrets hidden.
+priv fn describe(x: net.Exchange, ready: app.Ready) -> app.Detail {
+    let hops = x.hops.clone()
+    for h in mut hops {
+        h.url = ready.masker.mask(h.url)
+        for p in mut h.sent { p.value = ready.masker.mask(p.value) }
+    }
+    let sent = net.shorten(std.text.from_utf8_lossy(ready.body), 65_536)
+    app.Detail {
+        hops: move hops, failure: x.failure.clone(), note: x.note.clone(), truncated: x.truncated, wire_len: x.wire_len
+        sent_body: ready.masker.mask(sent)
+    }
+}
+
+pub fn cookie_lines(workspace: i64) -> Vec<net.CookieLine> needs { sql.Db } fails { sql.Error } {
+    let saved = store.cookies(workspace)?
+    [net.CookieLine { host: c.host.clone(), path: c.path.clone(), secure: c.secure, line: c.line.clone(), at: c.at } for c in saved]
+}
+
+pub fn keep_cookies(workspace: i64, lines: Vec<net.CookieLine>) needs { sql.Db } fails { sql.Error } {
+    for c in lines {
+        let name = core.cut(c.line, 0, c.line.find("=") ?? c.line.len()).trim()
+        store.save_cookie(workspace, store.Cookie { id: 0, host: c.host.clone(), path: c.path.clone(), secure: c.secure, name: move name, line: c.line.clone(), at: c.at })?
+    }
+}

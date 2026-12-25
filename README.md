@@ -4,6 +4,8 @@ A local API client in the spirit of Hoppscotch and Yaak: a native macOS app and 
 command, written in [Blood](https://github.com/anomalyco/blood). No account, no
 cloud, no telemetry. Everything is in one SQLite file on your Mac.
 
+![Lancet showing a GitHub API request and its JSON response](docs/screenshot.png)
+
 ## Build and run
 
 Needs Blood 0.0.23 and Xcode's command line tools.

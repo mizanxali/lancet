@@ -1,0 +1,196 @@
+/// The saved shape of a request. Everything here is plain data: no I/O and no secrets handling.
+namespace core
+
+/// A name and value that can be switched off without being deleted: a header, query parameter,
+/// form field or variable.
+@derive(std.Json, Eq, Show)
+pub struct Pair {
+    pub name: str
+    pub value: str
+    pub enabled: bool = true
+}
+
+pub fn Pair.of(name: str, value: str) -> core.Pair {
+    core.Pair { name: name.clone(), value: value.clone() }
+}
+
+/// What a request speaks once it is sent.
+@derive(Copy, std.Json, Eq, Show)
+pub enum Protocol { Http, GraphQl, Sse, WebSocket }
+
+pub const PROTOCOLS: [core.Protocol; 4] = [.Http, .GraphQl, .Sse, .WebSocket]
+
+pub fn Protocol.label(p: core.Protocol) -> str {
+    match p {
+        .Http => "HTTP"
+        .GraphQl => "GraphQL"
+        .Sse => "SSE"
+        .WebSocket => "WebSocket"
+    }
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum BodyKind { None, Json, Text, Form, Multipart, File }
+
+pub const BODY_KINDS: [core.BodyKind; 6] = [.None, .Json, .Text, .Form, .Multipart, .File]
+
+pub fn BodyKind.label(k: core.BodyKind) -> str {
+    match k {
+        .None => "None"
+        .Json => "JSON"
+        .Text => "Text"
+        .Form => "Form"
+        .Multipart => "Multipart"
+        .File => "File"
+    }
+}
+
+/// One field of a multipart body. With `is_file`, `value` is a path.
+@derive(std.Json, Eq, Show)
+pub struct Part {
+    pub name: str
+    pub value: str
+    pub is_file: bool = false
+    pub enabled: bool = true
+}
+
+/// Every kind keeps its own draft, so switching kinds and back loses nothing.
+@derive(std.Json, Eq, Show)
+pub struct Body {
+    pub kind: core.BodyKind = .None
+    pub text: str = ""
+    pub form: Vec<core.Pair> = []
+    pub parts: Vec<core.Part> = []
+    pub file: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum AuthKind { None, Basic, Bearer, ApiKey }
+
+pub const AUTH_KINDS: [core.AuthKind; 4] = [.None, .Basic, .Bearer, .ApiKey]
+
+pub fn AuthKind.label(k: core.AuthKind) -> str {
+    match k {
+        .None => "None"
+        .Basic => "Basic"
+        .Bearer => "Bearer"
+        .ApiKey => "API key"
+    }
+}
+
+/// Like `Body`, keeps a draft for every kind.
+@derive(std.Json, Eq, Show)
+pub struct Auth {
+    pub kind: core.AuthKind = .None
+    pub user: str = ""
+    pub password: str = ""
+    pub token: str = ""
+    pub key_name: str = "X-API-Key"
+    pub key_value: str = ""
+    pub key_in_query: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphQl {
+    pub query: str = ""
+    pub variables: str = ""
+    pub operation: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct Options {
+    pub follow_redirects: bool = true
+    pub timeout_ms: u64 = 30_000
+    pub keep_history: bool = true
+}
+
+/// Everything the user can edit about a request, templates included.
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    pub name: str = ""
+    pub protocol: core.Protocol = .Http
+    pub method: str = "GET"
+    pub url: str = ""
+    pub params: Vec<core.Pair> = []
+    pub headers: Vec<core.Pair> = []
+    pub body: core.Body = core.Body {}
+    pub auth: core.Auth = core.Auth {}
+    pub graphql: core.GraphQl = core.GraphQl {}
+    pub options: core.Options = core.Options {}
+}
+
+pub const METHODS: [str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+pub fn Request.get(url: str) -> core.Request { core.Request { url: url.clone() } }
+
+/// The name to show in lists: the user's own, or the method and URL.
+pub fn Request.title(r: core.Request) -> str {
+    if !r.name.trim_view().is_empty() { return r.name.clone() }
+    if r.url.trim_view().is_empty() { return "Untitled" }
+    let shown: view str = strip_scheme(r.url)
+    shown.to_owned()
+}
+
+/// `url` without `http://` or `https://`.
+pub fn strip_scheme(url: str) -> view str {
+    if url.starts_with("https://") { return url[8..] }
+    if url.starts_with("http://") { return url[7..] }
+    url
+}
+
+/// Whether the request always sends a body of some kind.
+pub fn Request.has_body(r: core.Request) -> bool {
+    r.protocol is .GraphQl || !(r.body.kind is .None)
+}
+
+/// Sets the first header called `name` (ignoring case), or adds it.
+pub fn set_pair(mut pairs: Vec<core.Pair>, name: str, value: str) {
+    for p in mut pairs {
+        if eq_ignore_case(p.name, name) {
+            p.value = value.clone()
+            p.enabled = true
+            return
+        }
+    }
+    pairs.push(core.Pair.of(name, value))
+}
+
+/// The first enabled pair called `name`, ignoring case.
+pub fn find_pair(pairs: [core.Pair], name: str) -> Option<str> {
+    for p in pairs {
+        if p.enabled && eq_ignore_case(p.name, name) { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+test "a request survives a round trip through JSON" {
+    let r = core.Request {
+        name: "Login"
+        method: "POST"
+        url: "{{base_url}}/login"
+        headers: [core.Pair.of("Accept", "application/json")]
+        body: core.Body { kind: .Json, text: "{\"user\": \"ada\"}" }
+        auth: core.Auth { kind: .Basic, user: "ada", password: "{{password}}" }
+    }
+    assert std.json.decode<core.Request>(std.json.encode(r))? == r
+}
+
+test "an old saved request gets defaults for new fields" {
+    let r = std.json.decode<core.Request>(r#"{"url": "https://example.com"}"#)?
+    assert r.method == "GET" && r.options.follow_redirects && r.options.timeout_ms == 30_000
+}
+
+test "a request without a name is listed by its URL" {
+    assert core.Request.get("https://example.com/a").title() == "example.com/a"
+    assert core.Request.get("").title() == "Untitled"
+}

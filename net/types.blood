@@ -1,0 +1,122 @@
+/// What sending a request produces, whether it worked or not.
+namespace net
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FailKind {
+    BadRequest, Dns, Refused, Unreachable, Timeout, TlsVersion, Certificate, Tls, Closed, BadReply, TooManyRedirects, Cancelled, File
+}
+
+/// Why a request didn't get a response, in words for the person who sent it.
+@derive(Eq, Show, std.Json)
+pub struct Failure {
+    pub kind: net.FailKind
+    pub message: str
+}
+
+/// How long each phase took, in nanoseconds. Zero means it didn't happen.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Timings {
+    pub dns: u64 = 0
+    pub connect: u64 = 0
+    pub tls: u64 = 0
+    /// From the request being written to the first byte of the reply.
+    pub wait: u64 = 0
+    pub download: u64 = 0
+}
+
+pub fn Timings.total(t: net.Timings) -> u64 { t.dns + t.connect + t.tls + t.wait + t.download }
+
+/// One request and the head of its reply. Following a redirect adds another.
+@derive(Eq, Show, std.Json)
+pub struct Hop {
+    pub method: str
+    pub url: str
+    /// Exactly what was sent, in order.
+    pub sent: Vec<core.Pair>
+    pub sent_body_len: u64 = 0
+    pub address: str = ""
+    pub version: str = ""
+    pub status: u16 = 0
+    pub reason: str = ""
+    pub headers: Vec<core.Pair> = []
+    pub timings: net.Timings = net.Timings {}
+}
+
+/// A `Set-Cookie` line and where it came from, enough to rebuild a cookie jar.
+@derive(Eq, Show, std.Json)
+pub struct CookieLine {
+    pub host: str
+    pub path: str
+    pub secure: bool
+    pub line: str
+    /// Seconds since 1970.
+    pub at: i64
+}
+
+pub struct Exchange {
+    pub hops: Vec<net.Hop> = []
+    /// Decoded body of the last hop.
+    pub body: Vec<u8> = []
+    /// Bytes of body received, before decompression.
+    pub wire_len: u64 = 0
+    /// The body was longer than the limit and is cut off.
+    pub truncated: bool = false
+    /// Something about the reply worth telling the user, such as a body that wouldn't decompress.
+    pub note: str = ""
+    pub cookies: Vec<net.CookieLine> = []
+    pub failure: Option<net.Failure> = .None
+}
+
+pub fn Exchange.status(x: net.Exchange) -> u16 { if x.hops.is_empty() { 0 } else { x.hops[x.hops.len() - 1].status } }
+
+pub fn Exchange.header(x: net.Exchange, name: str) -> str {
+    if x.hops.is_empty() { return "" }
+    core.find_pair(x.hops[x.hops.len() - 1].headers, name) ?? ""
+}
+
+pub fn Exchange.elapsed(x: net.Exchange) -> u64 {
+    let sum: u64 = 0
+    for h in x.hops { sum += h.timings.total() }
+    sum
+}
+
+/// Per-send settings that aren't part of the request.
+pub struct SendOptions {
+    pub max_body: u64 = 10_485_760
+    pub cookies: Vec<net.CookieLine> = []
+}
+
+/// Something that happened on an SSE or WebSocket connection.
+@derive(Eq, Show)
+pub enum StreamEvent {
+    /// The connection is up. For SSE the hop has the reply's head.
+    Opened { hop: net.Hop }
+    Message { event: str, id: str, text: str }
+    Binary { bytes: Vec<u8> }
+    Sent { text: str }
+    Ping
+    Pong
+    /// The connection dropped and another attempt starts after `delay_ms`.
+    Retrying { delay_ms: u64, why: str }
+    Closed { code: u16, reason: str }
+    Failed { failure: net.Failure }
+}
+
+/// What the user asks an open WebSocket to do.
+@derive(Eq, Show)
+pub enum StreamCommand { Text { text: str }, Binary { bytes: Vec<u8> }, Ping, Close }
+
+pub fn fault(kind: net.FailKind, message: str) -> net.Failure { net.Failure { kind, message: message.clone() } }
+
+/// Turns the engine's low-level TLS failure into something actionable.
+pub fn tls_failure(kind: http.TlsErrorKind, detail: str, host: str) -> net.Failure {
+    match kind {
+        .Handshake => net.fault(.TlsVersion, "$host refused the TLS 1.3 handshake. Lancet only speaks TLS 1.3, so servers limited to TLS 1.2 or older can't be reached. ($detail)")
+        .UnknownCa => net.fault(.Certificate, "$host has a certificate from an authority this Mac doesn't trust. If you expected that, add the authority's certificate in Settings. ($detail)")
+        .Expired => net.fault(.Certificate, "The certificate for $host has expired or isn't valid yet. ($detail)")
+        .HostnameMismatch => net.fault(.Certificate, "The certificate that answered isn't for $host. ($detail)")
+        .BadCert => net.fault(.Certificate, "The certificate for $host can't be used. ($detail)")
+        .Closed => net.fault(.Closed, "$host closed the connection during TLS. ($detail)")
+        .Protocol | .Disabled => net.fault(.Tls, "TLS with $host failed. ($detail)")
+    }
+}

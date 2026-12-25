@@ -1,0 +1,243 @@
+/// HTTP/1.1 as bytes: writing a request head, reading a reply head, and splitting out the body.
+/// Pure, so odd servers can be tested without a socket.
+namespace net
+
+pub const ACCEPT_ENCODING: str = "gzip, deflate, br, zstd"
+
+/// The headers to send, in order: the user's own, then defaults for what they left out.
+pub fn full_headers(o: core.Outgoing, url: http.Url, body_len: u64, cookie: Option<str>) -> Vec<core.Pair> {
+    let out: Vec<core.Pair> = []
+    if core.find_pair(o.headers, "Host") is .None {
+        let port = if url.port == 0 || url.port == http.default_port(url.scheme) { "" } else { ":${url.port}" }
+        out.push(core.Pair { name: "Host", value: "${url.host}$port" })
+    }
+    for h in o.headers {
+        // The length is ours to state: a wrong one hangs or desynchronises the connection.
+        if core.eq_ignore_case(h.name, "Content-Length") { continue }
+        out.push(core.Pair.of(h.name, h.value))
+    }
+    if cookie is .Some(jar) {
+        let i = out.find_index({ h => core.eq_ignore_case(h.name, "Cookie") }) ?? out.len()
+        if i < out.len() { out[i].value = "${out[i].value}; $jar" } else { out.push(core.Pair.of("Cookie", jar)) }
+    }
+    core.add_missing(mut out, "User-Agent", core.USER_AGENT)
+    core.add_missing(mut out, "Accept", "*/*")
+    core.add_missing(mut out, "Accept-Encoding", ACCEPT_ENCODING)
+    core.add_missing(mut out, "Connection", "close")
+    if body_len > 0 || o.method == "POST" || o.method == "PUT" || o.method == "PATCH" {
+        out.push(core.Pair { name: "Content-Length", value: "$body_len" })
+    }
+    out
+}
+
+/// The request line and headers as bytes. Refuses anything that would break out of its line.
+pub fn write_head(method: str, target: str, headers: [core.Pair]) -> std.bytes.Bytes fails { net.Failure } {
+    if !is_token(method) { fail net.fault(.BadRequest, "\"$method\" isn't a valid method") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$method $target HTTP/1.1\r\n")
+    for h in headers {
+        if !is_token(h.name) { fail net.fault(.BadRequest, "\"${h.name}\" isn't a valid header name") }
+        for i in 0..h.value.len() {
+            let c = h.value.byte(i)
+            if (c < ' ' && c != '\t') || c == 127 {
+                fail net.fault(.BadRequest, "the value of ${h.name} contains a line break or control character")
+            }
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn is_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if !word && !"!#$$%&'*+-.^_`|~".contains_byte(c) { return false }
+    }
+    !s.is_empty()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Framing { Empty, Length { len: u64 }, Chunked, UntilClose }
+
+@derive(Eq, Show)
+pub struct ReplyHead {
+    pub version: str
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<core.Pair>
+    pub framing: net.Framing
+}
+
+pub const MAX_HEAD: u64 = 262_144
+
+/// Where the head ends (after its blank line), or `None` if more bytes are needed.
+pub fn head_end(rx: [u8]) -> Option<u64> {
+    for i in 0..rx.len() {
+        if rx[i] != '\n' { continue }
+        if i + 1 < rx.len() && rx[i + 1] == '\n' { return .Some(i + 2) }
+        if i + 2 < rx.len() && rx[i + 1] == '\r' && rx[i + 2] == '\n' { return .Some(i + 3) }
+    }
+    .None
+}
+
+/// Reads a reply head. Forgiving about spacing and line endings, strict about the status line.
+pub fn parse_head(rx: [u8], method: str) -> net.ReplyHead fails { net.Failure } {
+    let text = std.text.from_utf8_lossy(rx)
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let first = lines[0].clone()
+    if !first.starts_with("HTTP/") {
+        fail net.fault(.BadReply, "the server didn't answer with HTTP; it sent: ${shorten(first, 80)}")
+    }
+    let space = first.find(" ") ?? first.len()
+    let rest = core.cut(first, space, first.len()).trim()
+    let digits = if rest.len() >= 3 && rest.is_char_boundary(3) { core.cut(rest, 0, 3) } else { rest.clone() }
+    let status = (std.num.parse_u64(digits) ?? fail net.fault(.BadReply, "the server sent an unreadable status line: ${shorten(first, 80)}")).to_u16()
+    let headers: Vec<core.Pair> = []
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        if line.is_empty() { break }
+        if (line.starts_with(" ") || line.starts_with("\t")) && !headers.is_empty() {
+            let last = headers.len() - 1
+            headers[last].value = "${headers[last].value} ${line.trim()}"
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        headers.push(core.Pair { name: line[..colon].trim(), value: line[colon + 1..].trim() })
+    }
+    let framing = framing_of(status, method, headers)?
+    core.Pair.of("", "")
+    net.ReplyHead {
+        version: core.cut(first, 0, space)
+        status
+        reason: if rest.len() > 3 { core.cut(rest, digits.len(), rest.len()).trim() } else { "" }
+        headers: move headers
+        framing
+    }
+}
+
+priv fn framing_of(status: u16, method: str, headers: Vec<core.Pair>) -> net.Framing fails { net.Failure } {
+    if method == "HEAD" || status < 200 || status == 204 || status == 304 { return .Empty }
+    if core.find_pair(headers, "Transfer-Encoding") is .Some(te) {
+        if std.text.ascii_lower_str(te).contains("chunked") { return .Chunked }
+    }
+    if core.find_pair(headers, "Content-Length") is .Some(text) {
+        let len = std.num.parse_u64(text) ?? fail net.fault(.BadReply, "the server sent an unreadable Content-Length: $text")
+        return .Length(len)
+    }
+    .UntilClose
+}
+
+pub fn shorten(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${core.cut(text, 0, text.floor_char_boundary(most))}…"
+}
+
+@derive(Copy, Eq)
+priv enum ChunkState { Size, Data, DataEnd, Trailer, Done }
+
+/// Takes chunked framing off a body as it arrives.
+pub struct Dechunker {
+    priv state: ChunkState = .Size
+    priv line: str = ""
+    priv left: u64 = 0
+}
+
+pub fn Dechunker.is_done(d: net.Dechunker) -> bool { d.state == .Done }
+
+pub fn Dechunker.feed(mut d: net.Dechunker, rx: [u8], mut out: std.bytes.Bytes) fails { net.Failure } {
+    let i: u64 = 0
+    while i < rx.len() && d.state != .Done {
+        if d.state == .Data {
+            let take = std.num.min(d.left, rx.len() - i)
+            out.push_bytes(rx[i..i + take])
+            i += take
+            d.left -= take
+            if d.left == 0 { d.state = .DataEnd }
+            continue
+        }
+        let c = rx[i]
+        i += 1
+        if c != '\n' {
+            if d.line.len() > 4096 || c >= 128 { fail net.fault(.BadReply, "the server sent a broken chunked body") }
+            if c != '\r' { d.line.push_byte(c) }
+            continue
+        }
+        let line = std.mem.take(mut d.line)
+        match d.state {
+            .Size => {
+                let end = line.find(";") ?? line.len()
+                d.left = parse_hex(line[..end].trim()) ?? fail net.fault(.BadReply, "the server sent a broken chunk size: ${shorten(line, 40)}")
+                d.state = if d.left == 0 { .Trailer } else { .Data }
+            }
+            .DataEnd => d.state = .Size
+            .Trailer => { if line.is_empty() { d.state = .Done } }
+            .Data | .Done => {}
+        }
+    }
+}
+
+priv fn parse_hex(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = core.lower(s.byte(i))
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        n = n * 16 + d.to_u64()
+    }
+    .Some(n)
+}
+
+/// Undoes `Content-Encoding`. Returns the body as sent, with a note, when that fails.
+pub fn decompress(encoding: str, move body: Vec<u8>, max: u64) -> (Vec<u8>, str) {
+    let layers = encoding.split(",")
+    let out = move body
+    let i = layers.len()
+    while i > 0 {
+        i -= 1
+        let name = std.text.ascii_lower_str(layers[i].trim())
+        if name.is_empty() || name == "identity" || out.is_empty() { continue }
+        let next: Option<Vec<u8>> = if name == "br" {
+            try { .Some(brotli.decompress(out, max)?) } catch { brotli.Error => .None }
+        } else {
+            try { .Some(http.decode_content(name, out, max)?) } catch { http.ResponseError => .None }
+        }
+        if move next is .Some(plain) { out = move plain } else {
+            return (out, "The body says it is $name-compressed but couldn't be decompressed within the size limit, so it is shown as sent.")
+        }
+    }
+    (out, "")
+}
+
+/// Where a redirect leads, or `None` if this reply isn't one.
+pub fn redirect_target(head: net.ReplyHead, from: str) -> Option<str> {
+    if head.status != 301 && head.status != 302 && head.status != 303 && head.status != 307 && head.status != 308 { return .None }
+    let location = core.find_pair(head.headers, "Location") ?? return .None
+    let next = std.url.resolve(from, location) ?? return .None
+    .Some(core.finish_url(next.href(), .Http))
+}
+
+/// The request to make after a redirect, following what browsers and curl do.
+pub fn redirected(o: core.Outgoing, status: u16, next: str) -> core.Outgoing {
+    let out = o.clone()
+    out.url = next.clone()
+    let becomes_get = (status == 303 && o.method != "HEAD") || ((status == 301 || status == 302) && o.method == "POST")
+    if becomes_get {
+        out.method = "GET"
+        out.payload = .Empty
+        out.headers.retain { h => !core.eq_ignore_case(h.name, "Content-Type") && !core.eq_ignore_case(h.name, "Content-Encoding") }
+    }
+    if origin(o.url) != origin(next) {
+        out.headers.retain { h => !core.eq_ignore_case(h.name, "Authorization") && !core.eq_ignore_case(h.name, "Cookie") && !core.eq_ignore_case(h.name, "Host") }
+    }
+    out
+}
+
+priv fn origin(url: str) -> str {
+    let u = std.url.parse(url) ?? return url.clone()
+    u.origin()
+}

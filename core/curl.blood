@@ -1,0 +1,404 @@
+/// Reading a pasted `curl` command and writing one back.
+namespace core
+
+@derive(Eq, Show)
+pub struct CurlError { pub message: str }
+
+pub struct Curl {
+    pub request: core.Request
+    /// Options that were understood but can't be honoured, or weren't recognised.
+    pub warnings: Vec<str>
+}
+
+/// Splits a command the way a POSIX shell would, without expanding anything.
+pub fn split_shell(text: str) -> Vec<str> fails { core.CurlError } {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' {
+            i += 1
+            if i < text.len() && text.byte(i) == '\r' { i += 1 }
+            if i < text.len() && text.byte(i) != '\n' {
+                word.push_byte(text.byte(i))
+                started = true
+            }
+            i += 1
+        } else if c == '\'' {
+            started = true
+            i += 1
+            while i < text.len() && text.byte(i) != '\'' { word.push_byte(text.byte(i)); i += 1 }
+            if i >= text.len() { fail core.CurlError { message: "a ' is never closed" } }
+            i += 1
+        } else if c == '$' && i + 1 < text.len() && text.byte(i + 1) == '\'' {
+            started = true
+            i = ansi_quoted(text, i + 2, mut word)?
+        } else if c == '"' {
+            started = true
+            i += 1
+            while i < text.len() && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < text.len() {
+                    let n = text.byte(i + 1)
+                    if n == '\n' { i += 2; continue }
+                    if n == '"' || n == '\\' || n == '$' || n == '`' { i += 1 }
+                }
+                word.push_byte(text.byte(i))
+                i += 1
+            }
+            if i >= text.len() { fail core.CurlError { message: "a \" is never closed" } }
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if started { out.push(word.to_str() ?? ""); word.clear(); started = false }
+            i += 1
+        } else {
+            word.push_byte(c)
+            started = true
+            i += 1
+        }
+    }
+    if started { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// `$'...'` quoting, as "Copy as cURL" in browsers writes it. Returns where it ends.
+priv fn ansi_quoted(text: str, from: u64, mut word: std.bytes.Bytes) -> u64 fails { core.CurlError } {
+    let i = from
+    while i < text.len() && text.byte(i) != '\'' {
+        if text.byte(i) != '\\' || i + 1 >= text.len() { word.push_byte(text.byte(i)); i += 1; continue }
+        let c = text.byte(i + 1)
+        i += 2
+        match c {
+            'n' => word.push_byte('\n')
+            'r' => word.push_byte('\r')
+            't' => word.push_byte('\t')
+            '0' => word.push_byte(0)
+            'x' | 'u' => {
+                let most: u64 = if c == 'x' { 2 } else { 4 }
+                let value: u32 = 0
+                let read: u64 = 0
+                while read < most && i < text.len() && hex_digit(text.byte(i)) is .Some(d) {
+                    value = value * 16 + d
+                    read += 1
+                    i += 1
+                }
+                if c == 'x' { word.push_byte(value.to_u8()) } else {
+                    let s: str = ""
+                    s.push_scalar(value)
+                    word.push_str(s)
+                }
+            }
+            other => word.push_byte(other)
+        }
+    }
+    if i >= text.len() { fail core.CurlError { message: "a $$' is never closed" } }
+    i + 1
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let l = core.lower(c)
+    if l >= 'a' && l <= 'f' { return .Some((l - 'a' + 10).to_u32()) }
+    .None
+}
+
+/// Short options that take a value, and the long form of each short option we act on.
+const SHORT_WITH_VALUE: str = "XHdFuAebmoTxcwKCEyYzQrtDPU"
+const LONG: [(str, str); 13] = [
+    ("-X", "--request"), ("-H", "--header"), ("-d", "--data"), ("-F", "--form"), ("-u", "--user"),
+    ("-A", "--user-agent"), ("-e", "--referer"), ("-b", "--cookie"), ("-m", "--max-time"),
+    ("-T", "--upload-file"), ("-G", "--get"), ("-I", "--head"), ("-L", "--location"),
+]
+
+/// Long options we act on that take a value.
+const WITH_VALUE: [str; 19] = [
+    "--request", "--header", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode",
+    "--json", "--form", "--form-string", "--user", "--user-agent", "--referer", "--cookie", "--max-time",
+    "--upload-file", "--url", "--oauth2-bearer", "--url-query",
+]
+
+/// Options with a value that make no difference to the request itself.
+const IGNORED_WITH_VALUE: [str; 17] = [
+    "-o", "--output", "-w", "--write-out", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time",
+    "-c", "--cookie-jar", "--max-redirs", "-D", "--dump-header", "--limit-rate", "--ciphers", "--tls-max", "--stderr",
+]
+
+const IGNORED: [str; 25] = [
+    "-s", "--silent", "-S", "--show-error", "-v", "--verbose", "-i", "--include", "--compressed", "-f", "--fail",
+    "-N", "--no-buffer", "--http1.1", "--http2", "-#", "--progress-bar", "--tlsv1.2", "--tlsv1.3", "-g", "--globoff",
+    "--fail-with-body", "--no-progress-meter", "-O", "--location-trusted",
+]
+
+/// Other options that take a value. Each earns a warning.
+const REFUSED_WITH_VALUE: [str; 16] = [
+    "-x", "--proxy", "-U", "--proxy-user", "-E", "--cert", "--key", "--cacert", "--capath", "--resolve",
+    "--connect-to", "--unix-socket", "--interface", "-K", "--config", "--aws-sigv4",
+]
+
+/// What the data options have added up to so far.
+struct Data {
+    chunks: Vec<str> = []
+    /// Set while every chunk came from `--data-urlencode name=value`.
+    pairs: Vec<core.Pair> = []
+    plain: bool = false
+    json: bool = false
+    file: Option<str> = .None
+}
+
+pub fn parse_curl(text: str) -> core.Curl fails { core.CurlError } {
+    let words = core.split_shell(text)?
+    if !words.is_empty() && (words[0] == "$$" || words[0] == "%") { let _ = try words.remove(0) }
+    if words.is_empty() || core.file_name(words[0]) != "curl" { fail core.CurlError { message: "this doesn't start with curl" } }
+    let r = core.Request.get("")
+    r.options.follow_redirects = false
+    let warnings: Vec<str> = []
+    let method: Option<str> = .None
+    let data = Data {}
+    let as_query = false
+    let i: u64 = 1
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if !word.starts_with("-") || word == "-" {
+            if !r.url.is_empty() { warnings.push("Only the first URL is used, not $word"); continue }
+            r.url = move word
+            continue
+        }
+        // `-sSLd x` and `-XPOST`: act on the first letter and push the rest back.
+        let value: Option<str> = .None
+        let name = word.clone()
+        if !word.starts_with("--") && word.len() > 2 && word.byte(1) < 128 {
+            let head: view str = word[..2]
+            name = head.to_owned()
+            if SHORT_WITH_VALUE.contains(word[1..2]) {
+                value = .Some(core.cut(word, 2, word.len()))
+            } else {
+                i -= 1
+                words[i] = "-${word[2..]}"
+            }
+        }
+        for l in LONG { if name == l.0 { name = l.1.clone() } }
+        let takes = contains(WITH_VALUE, name) || contains(IGNORED_WITH_VALUE, name) || contains(REFUSED_WITH_VALUE, name)
+        if takes && value is .None {
+            if i >= words.len() { fail core.CurlError { message: "$name needs a value" } }
+            value = .Some(words[i].clone())
+            i += 1
+        }
+        let v = value ?? ""
+        match name {
+            "--request" => method = .Some(move v)
+            "--url" => r.url = move v
+            "--header" => add_header(mut r, v)
+            "--user-agent" => r.headers.push(core.Pair.of("User-Agent", v))
+            "--referer" => r.headers.push(core.Pair.of("Referer", v))
+            "--cookie" => {
+                if v.contains("=") { r.headers.push(core.Pair.of("Cookie", v)) } else { warnings.push("Reading cookies from the file $v isn't supported") }
+            }
+            "--user" => {
+                r.auth.kind = .Basic
+                let colon = v.find(":") ?? v.len()
+                let user: view str = v[..colon]
+                r.auth.user = user.to_owned()
+                let password: view str = if colon < v.len() { v[colon + 1..] } else { "" }
+                r.auth.password = password.to_owned()
+            }
+            "--oauth2-bearer" => { r.auth.kind = .Bearer; r.auth.token = move v }
+            "--max-time" => r.options.timeout_ms = ((std.num.parse_f64(v) ?? 30.0) * 1000.0).to_u64()
+            "--data" | "--data-ascii" | "--data-binary" => {
+                if v.starts_with("@") {
+                    data.file = .Some(core.cut(v, 1, v.len()))
+                } else { data.plain = true; data.chunks.push(move v) }
+            }
+            "--data-raw" => { data.plain = true; data.chunks.push(move v) }
+            "--json" => { data.plain = true; data.json = true; data.chunks.push(move v) }
+            "--data-urlencode" => {
+                let eq = v.find("=") ?? v.len()
+                let key = core.cut(v, 0, eq)
+                let content = if eq < v.len() { core.cut(v, eq + 1, v.len()) } else { "" }
+                if eq == v.len() || eq == 0 {
+                    data.plain = true
+                    let chunk: str = ""
+                    std.url.encode_form(mut chunk, if eq == 0 { content } else { v })
+                    data.chunks.push(move chunk)
+                } else {
+                    data.pairs.push(core.Pair.of(key, content))
+                    let chunk = "$key="
+                    std.url.encode_form(mut chunk, content)
+                    data.chunks.push(move chunk)
+                }
+            }
+            "--url-query" => {
+                let eq = v.find("=") ?? v.len()
+                r.params.push(core.Pair.of(core.cut(v, 0, eq), if eq < v.len() { core.cut(v, eq + 1, v.len()) } else { "" }))
+            }
+            "--form" | "--form-string" => {
+                let eq = v.find("=") ?? fail core.CurlError { message: "-F $v should be name=value" }
+                r.body.kind = .Multipart
+                r.body.parts.push(form_part(core.cut(v, 0, eq), core.cut(v, eq + 1, v.len()), name == "--form", mut warnings))
+            }
+            "--upload-file" => {
+                r.body.kind = .File
+                r.body.file = move v
+                if method is .None { method = .Some("PUT") }
+            }
+            "--get" => as_query = true
+            "--head" => method = .Some("HEAD")
+            "--location" => r.options.follow_redirects = true
+            "-k" | "--insecure" => warnings.push("Certificates are always checked, so -k was ignored. Add a custom CA instead.")
+            other => {
+                if contains(REFUSED_WITH_VALUE, other) || !(contains(IGNORED, other) || contains(IGNORED_WITH_VALUE, other)) {
+                    warnings.push("$other isn't supported and was ignored")
+                }
+            }
+        }
+    }
+    if r.url.is_empty() { fail core.CurlError { message: "there is no URL in this command" } }
+    if as_query && !data.chunks.is_empty() {
+        r.url = "${r.url}${if r.url.contains("?") { "&" } else { "?" }}${std.text.join(data.chunks, "&")}"
+    } else { apply_data(mut r, move data) }
+    r.method = method ?? if as_query || r.body.kind is .None { "GET" } else { "POST" }
+    lift_auth(mut r)
+    core.Curl { request: move r, warnings: move warnings }
+}
+
+priv fn contains(list: [str], item: str) -> bool {
+    for x in list { if x == item { return true } }
+    false
+}
+
+priv fn add_header(mut r: core.Request, text: str) {
+    let colon = text.find(":") ?? text.len()
+    let name: view str = text[..colon]
+    let value: view str = if colon < text.len() { text[colon + 1..] } else { "" }
+    // `-H 'X-Empty;'` is curl's way to send a header with no value, and `-H 'Accept:'` to drop one.
+    if colon == text.len() {
+        if name.ends_with(";") { r.headers.push(core.Pair.of(core.cut(name, 0, name.len() - 1), "")) }
+        return
+    }
+    if value.trim_view().is_empty() { return }
+    r.headers.push(core.Pair { name: name.trim(), value: value.trim() })
+}
+
+priv fn form_part(name: str, value: str, files: bool, mut warnings: Vec<str>) -> core.Part {
+    if !files || !(value.starts_with("@") || value.starts_with("<")) {
+        return core.Part { name: name.clone(), value: value.clone() }
+    }
+    let end = value.find(";") ?? value.len()
+    if end < value.len() { warnings.push("${value[end + 1..]} on the file for $name was ignored") }
+    let path: view str = value[1..end]
+    core.Part { name: name.clone(), value: path.to_owned(), is_file: true }
+}
+
+/// Picks the body kind that sends the same bytes and is nicest to edit.
+priv fn apply_data(mut r: core.Request, move data: Data) {
+    if data.file is .Some(path) {
+        r.body.kind = .File
+        r.body.file = path.clone()
+        core.add_missing(mut r.headers, "Content-Type", "application/x-www-form-urlencoded")
+        return
+    }
+    if data.chunks.is_empty() { return }
+    let text = std.text.join(data.chunks, if data.json { "" } else { "&" })
+    let sent = core.find_pair(r.headers, "Content-Type")
+    if data.json {
+        core.add_missing(mut r.headers, "Accept", "application/json")
+    }
+    if data.json || (sent ?? "").contains("json") {
+        r.body.kind = .Json
+        r.body.text = move text
+        if (sent ?? "") == "application/json" { drop_header(mut r.headers, "Content-Type") }
+        return
+    }
+    if (sent ?? "application/x-www-form-urlencoded") == "application/x-www-form-urlencoded" {
+        let pairs: Option<Vec<core.Pair>> = if data.plain { decode_form(text) } else { .Some(data.pairs.clone()) }
+        if pairs is .Some(form) {
+            r.body.kind = .Form
+            r.body.form = form.clone()
+            drop_header(mut r.headers, "Content-Type")
+            return
+        }
+        core.add_missing(mut r.headers, "Content-Type", "application/x-www-form-urlencoded")
+    }
+    r.body.kind = .Text
+    r.body.text = move text
+}
+
+/// The fields of an encoded form, or `None` if encoding them again would send different bytes.
+priv fn decode_form(text: str) -> Option<Vec<core.Pair>> {
+    let out: Vec<core.Pair> = []
+    let again: str = ""
+    for piece in text.split("&") {
+        let eq = piece.find("=") ?? return .None
+        let name: str = ""
+        let value: str = ""
+        try {
+            std.enc.push_percent_decode_form(mut name, piece[..eq])?
+            std.enc.push_percent_decode_form(mut value, piece[eq + 1..])?
+        } catch { std.Malformed { .. } => return .None }
+        if name.is_empty() { return .None }
+        if !again.is_empty() { again.push("&") }
+        std.url.encode_form(mut again, name)
+        again.push("=")
+        std.url.encode_form(mut again, value)
+        out.push(core.Pair { name: move name, value: move value })
+    }
+    if again == text { .Some(move out) } else { .None }
+}
+
+priv fn drop_header(mut headers: Vec<core.Pair>, name: str) {
+    headers.retain { h => !core.eq_ignore_case(h.name, name) }
+}
+
+/// Moves a hand-written `Authorization: Bearer x` header into the auth editor.
+priv fn lift_auth(mut r: core.Request) {
+    if !(r.auth.kind is .None) { return }
+    let value = core.find_pair(r.headers, "Authorization") ?? ""
+    if !value.starts_with("Bearer ") || value.len() == 7 { return }
+    let token: view str = value[7..]
+    r.auth.kind = .Bearer
+    r.auth.token = token.to_owned()
+    drop_header(mut r.headers, "Authorization")
+}
+
+/// A `curl` command that sends the same request.
+pub fn to_curl(o: core.Outgoing) -> str {
+    let out = "curl"
+    let bodyless = o.payload is .Empty
+    if o.method != (if bodyless { "GET" } else { "POST" }) {
+        out.push(if o.method == "HEAD" { " --head" } else { " -X ${quote(o.method)}" })
+    }
+    if o.options.follow_redirects { out.push(" -L") }
+    out.push(" ${quote(o.url)}")
+    for h in o.headers {
+        out.push(" \\\n  -H ${quote(if h.value.is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" })}")
+    }
+    match o.payload {
+        .Empty => {}
+        .Text(text) => out.push(" \\\n  --data-raw ${quote(text)}")
+        .File(path) => out.push(" \\\n  --data-binary ${quote("@$path")}")
+        .Multipart(parts) => {
+            for p in parts {
+                let option = if p.is_file { "-F" } else { "--form-string" }
+                out.push(" \\\n  $option ${quote("${p.name}=${if p.is_file { "@" } else { "" }}${p.value}")}")
+            }
+        }
+    }
+    out
+}
+
+priv fn is_plain_mark(c: u8) -> bool {
+    c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ',' || c == '%' || c == '+'
+}
+
+/// Quotes `text` for a POSIX shell when it needs it.
+pub fn quote(text: str) -> str {
+    let plain = !text.is_empty()
+    for i in 0..text.len() {
+        let c = core.lower(text.byte(i))
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || is_plain_mark(c)
+        if !ok { plain = false; break }
+    }
+    if plain { return text.clone() }
+    "'${text.replace("'", "'\\''")}'"
+}

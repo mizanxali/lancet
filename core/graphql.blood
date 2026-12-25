@@ -1,0 +1,177 @@
+/// Reading a GraphQL server's schema and drafting queries from it.
+namespace core
+
+pub const INTROSPECTION: str = "query IntrospectionQuery { __schema { queryType { name } mutationType { name } subscriptionType { name } types { kind name description fields(includeDeprecated: true) { name description isDeprecated args { name type { ...T } } type { ...T } } inputFields { name description type { ...T } } enumValues(includeDeprecated: true) { name description } } } } fragment T on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }"
+
+@derive(Eq, Show)
+pub struct GqlArg {
+    pub name: str
+    /// As written in a schema, such as `[ID!]!`.
+    pub type_text: str
+}
+
+@derive(Eq, Show)
+pub struct GqlField {
+    pub name: str
+    pub description: str
+    pub type_text: str
+    pub args: Vec<core.GqlArg>
+    pub deprecated: bool
+}
+
+@derive(Eq, Show)
+pub struct GqlType {
+    pub name: str
+    pub kind: str
+    pub description: str
+    /// Fields, input fields or enum values, whichever the kind has.
+    pub fields: Vec<core.GqlField>
+}
+
+@derive(Eq, Show)
+pub struct Schema {
+    pub query: str
+    pub mutation: str
+    pub subscription: str
+    pub types: Vec<core.GqlType>
+}
+
+/// Reads the reply to `INTROSPECTION`.
+pub fn parse_schema(json: [u8]) -> core.Schema fails { core.PathError } {
+    let root = std.json.Value.parse_bytes(json) ?? fail core.PathError { message: "the server didn't answer with JSON" }
+    let data = root.get("data") ?? .Null
+    let schema = data.get("__schema") ?? .Null
+    if !schema.is_object() {
+        let errors = root.get("errors") ?? .Null
+        let first = errors.at(0) ?? .Null
+        let why = text_of(first, "message")
+        fail core.PathError { message: if why.is_empty() { "the server's answer has no schema" } else { "the server refused: $why" } }
+    }
+    let types: Vec<core.GqlType> = []
+    let list = schema.get("types") ?? .Null
+    for i in 0..list.len() {
+        let t = list.at(i) ?? .Null
+        let name = text_of(t, "name")
+        if name.starts_with("__") { continue }
+        let fields: Vec<core.GqlField> = []
+        for key in ["fields", "inputFields", "enumValues"] {
+            let items = t.get(key) ?? .Null
+            if !items.is_array() { continue }
+            for j in 0..items.len() { fields.push(read_field(items.at(j) ?? .Null)) }
+        }
+        types.push(core.GqlType { name: move name, kind: text_of(t, "kind"), description: text_of(t, "description"), fields: move fields })
+    }
+    core.Schema {
+        query: text_of(schema.get("queryType") ?? .Null, "name")
+        mutation: text_of(schema.get("mutationType") ?? .Null, "name")
+        subscription: text_of(schema.get("subscriptionType") ?? .Null, "name")
+        types: move types
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let found = v.get(key) ?? .Null
+    found.as_str() ?? ""
+}
+
+priv fn read_field(f: std.json.Value) -> core.GqlField {
+    let args: Vec<core.GqlArg> = []
+    let list = f.get("args") ?? .Null
+    if list.is_array() {
+        for i in 0..list.len() {
+            let a = list.at(i) ?? .Null
+            args.push(core.GqlArg { name: text_of(a, "name"), type_text: type_text(a.get("type") ?? .Null) })
+        }
+    }
+    let deprecated = f.get("isDeprecated") ?? .Null
+    core.GqlField {
+        name: text_of(f, "name")
+        description: text_of(f, "description")
+        type_text: type_text(f.get("type") ?? .Null)
+        args: move args
+        deprecated: deprecated.as_bool() ?? false
+    }
+}
+
+priv fn type_text(t: std.json.Value) -> str {
+    let inner = t.get("ofType") ?? .Null
+    match text_of(t, "kind") {
+        "NON_NULL" => "${type_text(inner)}!"
+        "LIST" => "[${type_text(inner)}]"
+        _ => text_of(t, "name")
+    }
+}
+
+/// `[User!]!` is about `User`.
+pub fn base_type(type_text: str) -> str {
+    type_text.replace("[", "").replace("]", "").replace("!", "")
+}
+
+pub fn Schema.type_named(s: core.Schema, name: str) -> Option<core.GqlType> {
+    let i = s.types.find_index({ t => t.name == name }) ?? return .None
+    .Some(s.types[i].clone())
+}
+
+/// A starting point for calling `field`, with required arguments as variables and the
+/// type's plain fields selected. `operation` is `query`, `mutation` or `subscription`.
+pub fn Schema.draft(s: core.Schema, operation: str, field: core.GqlField) -> core.GraphQl {
+    let declared: Vec<str> = []
+    let passed: Vec<str> = []
+    let values: Vec<str> = []
+    for a in field.args {
+        if !a.type_text.ends_with("!") { continue }
+        declared.push("$$${a.name}: ${a.type_text}")
+        passed.push("${a.name}: $$${a.name}")
+        values.push("  ${std.json.encode(a.name)}: null")
+    }
+    let out = operation.clone()
+    if !declared.is_empty() { out.push(" (${std.text.join(declared, ", ")})") }
+    out.push(" {\n  ${field.name}")
+    if !passed.is_empty() { out.push("(${std.text.join(passed, ", ")})") }
+    if s.type_named(core.base_type(field.type_text)) is .Some(t) {
+        if t.kind == "OBJECT" || t.kind == "INTERFACE" || t.kind == "UNION" {
+            out.push(" {\n")
+            let picked: u64 = 0
+            for f in t.fields {
+                if f.args.is_empty() && !f.deprecated && s.is_leaf(f.type_text) && picked < 12 {
+                    out.push("    ${f.name}\n")
+                    picked += 1
+                }
+            }
+            if picked == 0 { out.push("    __typename\n") }
+            out.push("  }")
+        }
+    }
+    out.push("\n}\n")
+    let variables = if values.is_empty() { "" } else { "{\n${std.text.join(values, ",\n")}\n}" }
+    core.GraphQl { query: move out, variables: move variables }
+}
+
+priv fn Schema.is_leaf(s: core.Schema, type_text: str) -> bool {
+    let base = core.base_type(type_text)
+    let i = s.types.find_index({ t => t.name == base }) ?? return true
+    s.types[i].kind == "SCALAR" || s.types[i].kind == "ENUM"
+}
+
+test "a schema is read and drafts a query" {
+    let json = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":null,"types":[
+        {"kind":"OBJECT","name":"Query","fields":[{"name":"user","description":"One user","args":[
+            {"name":"id","type":{"kind":"NON_NULL","ofType":{"kind":"SCALAR","name":"ID"}}},
+            {"name":"x","type":{"kind":"SCALAR","name":"Int"}}],"type":{"kind":"OBJECT","name":"User"}}]},
+        {"kind":"OBJECT","name":"User","fields":[
+            {"name":"id","args":[],"type":{"kind":"NON_NULL","ofType":{"kind":"SCALAR","name":"ID"}}},
+            {"name":"friends","args":[],"type":{"kind":"NON_NULL","ofType":{"kind":"LIST","ofType":{"kind":"OBJECT","name":"User"}}}}]},
+        {"kind":"SCALAR","name":"ID"},{"kind":"OBJECT","name":"__Type"}]}}}"#
+    let s = core.parse_schema(json)?
+    assert s.query == "Query" && s.mutation == "" && s.types.len() == 3
+    assert s.types[1].fields[1].type_text == "[User]!"
+    assert core.base_type("[User]!") == "User"
+    let d = s.draft("query", s.types[0].fields[0])
+    assert d.query == "query ($$id: ID!) {\n  user(id: $$id) {\n    id\n  }\n}\n"
+    assert d.variables == "{\n  \"id\": null\n}"
+}
+
+test "a refused introspection says why" {
+    let why = try { let _ = core.parse_schema(r#"{"errors":[{"message":"disabled"}]}"#)?; "" } catch { core.PathError { message } => message }
+    assert why == "the server refused: disabled"
+}

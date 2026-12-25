@@ -1,0 +1,95 @@
+namespace core
+
+priv fn sent(r: core.Request) -> core.Outgoing {
+    let resolver = core.Resolver.new([], Map.new())
+    core.resolve(r, mut resolver)
+}
+
+test "shell words keep quotes, escapes and line breaks" {
+    assert core.split_shell("a 'b c' \"d \\\"e\\\" $$f\" g\\ h \\\n  i ''")? == ["a", "b c", "d \"e\" $$f", "g h", "i", ""]
+    assert core.split_shell(r"$'a\nb\'c\u00e9\x21'")? == ["a\nb'cé!"]
+    for bad in ["'a", "\"a", "$$'a"] {
+        assert try { let _ = core.split_shell(bad)?; false } catch { core.CurlError { .. } => true }
+    }
+}
+
+test "a browser's Copy as cURL is understood" {
+    let c = core.parse_curl("curl 'https://api.test/v1/items?x=1' \\\n  -H 'accept: */*' \\\n  -H 'content-type: application/json' \\\n  -H 'authorization: Bearer abc' \\\n  --data-raw '{\"a\":\"it'\\''s\"}' \\\n  --compressed")?
+    assert c.warnings.is_empty()
+    assert c.request.method == "POST" && c.request.url == "https://api.test/v1/items?x=1"
+    assert c.request.body.kind == .Json && c.request.body.text == "{\"a\":\"it's\"}"
+    assert c.request.auth.kind == .Bearer && c.request.auth.token == "abc"
+    assert c.request.headers == [core.Pair.of("accept", "*/*")]
+}
+
+test "short options can be joined together and to their value" {
+    let c = core.parse_curl("curl -sSLXPUT -u ada:p:w -m2.5 localhost:80 -d a=1 -d 'b=x y'")?
+    assert c.request.method == "PUT" && c.request.options.follow_redirects
+    assert c.request.auth.user == "ada" && c.request.auth.password == "p:w"
+    assert c.request.options.timeout_ms == 2500
+    assert c.request.body.kind == .Text && c.request.body.text == "a=1&b=x y"
+}
+
+test "forms, uploads, -G and -I" {
+    let form = core.parse_curl("curl a.test -d 'a=1&b=x+y'")?.request
+    assert form.body.kind == .Form && form.body.form == [core.Pair.of("a", "1"), core.Pair.of("b", "x y")]
+    let encoded = core.parse_curl("curl a.test --data-urlencode 'q=a&b'")?.request
+    assert encoded.body.form == [core.Pair.of("q", "a&b")]
+    let multi = core.parse_curl("curl a.test -F 'n=v' -F 'f=@/tmp/x.png;type=image/png'")?
+    assert multi.request.body.parts == [
+        core.Part { name: "n", value: "v" }, core.Part { name: "f", value: "/tmp/x.png", is_file: true },
+    ]
+    assert multi.warnings.len() == 1
+    let get = core.parse_curl("curl -G a.test -d q=1 -d r=2")?.request
+    assert get.method == "GET" && get.url == "a.test?q=1&r=2" && get.body.kind == .None
+    assert core.parse_curl("curl -I a.test")?.request.method == "HEAD"
+    assert core.parse_curl("curl a.test -d @body.bin")?.request.body.file == "body.bin"
+}
+
+test "what can't be done is said out loud" {
+    let c = core.parse_curl("$ curl -k --proxy http://p a.test --weird b.test")?
+    assert c.request.url == "a.test" && c.warnings.len() == 4
+    for bad in ["wget a.test", "", "curl", "curl -H", "curl -é"] {
+        assert try { let _ = core.parse_curl(bad)?; false } catch { core.CurlError { .. } => true }
+    }
+}
+
+test "quoting leaves simple words alone" {
+    assert core.quote("https://a.test/x?y") == "'https://a.test/x?y'"
+    assert core.quote("a.test/x") == "a.test/x"
+    assert core.quote("it's é") == "'it'\\''s é'"
+    assert core.quote("") == "''"
+}
+
+priv fn header_lines(o: core.Outgoing) -> Vec<str> {
+    let out = ["${std.text.ascii_lower_str(h.name)}: ${h.value}" for h in o.headers]
+    out.sort()
+    out
+}
+
+/// Text with the characters most likely to break quoting.
+priv fn odd_text(mut t: std.Tape) -> str {
+    let bits: [str; 14] = ["a", "B7", " ", "'", "\"", "\\", "\n", "$$x", "&", "=", "%20", "é", ";", "@"]
+    let out: str = ""
+    for _ in 0..t.pick(6) { out.push(bits[t.pick(14)]) }
+    out
+}
+
+test "printing a request and reading it back sends the same thing" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let r = core.Request.get("https://a.test/p?q=1")
+        r.method = ["GET", "POST", "PUT", "DELETE"][t.pick(4)].clone()
+        r.options.follow_redirects = t.pick(2) == 0
+        r.headers.push(core.Pair { name: "X-One", value: odd_text(mut t).replace("\n", "").trim() })
+        r.body.kind = [core.BodyKind.None, .Json, .Text, .Form, .Multipart, .File][t.pick(6)]
+        r.body.text = "x${odd_text(mut t)}"
+        r.body.file = "f${odd_text(mut t)}x"
+        r.body.form = [core.Pair.of("n", odd_text(mut t)), core.Pair.of("k${odd_text(mut t)}", "v")]
+        r.body.parts = [core.Part { name: "n", value: odd_text(mut t) }, core.Part { name: "f", value: "/x/y", is_file: true }]
+        if t.pick(2) == 0 { r.auth.kind = .Basic; r.auth.user = "ada"; r.auth.password = odd_text(mut t) }
+        let before = sent(r)
+        let command = core.to_curl(before)
+        let after = try { sent(core.parse_curl(command)?.request) } catch { core.CurlError { .. } => return false }
+        after.method == before.method && after.url == before.url && after.payload == before.payload && header_lines(after) == header_lines(before)
+    }
+}

@@ -1,0 +1,70 @@
+namespace net
+
+priv fn out(method: str, url: str, headers: Vec<core.Pair>) -> core.Outgoing {
+    core.Outgoing { protocol: .Http, method: method.clone(), url: url.clone(), headers: headers.clone(), payload: .Empty, options: core.Options {} }
+}
+
+test "headers go out as written, duplicates and a custom Host included" {
+    let mine = [core.Pair.of("X-A", "1"), core.Pair.of("host", "other.test"), core.Pair.of("X-A", "2"), core.Pair.of("user-agent", "me")]
+    let o = out("GET", "http://a.test:81/x", mine)
+    let sent = net.full_headers(o, http.parse_url(o.url)?, 0, .Some("s=1"))
+    let text = net.write_head("GET", "/x", sent)?.to_str()?
+    assert text == "GET /x HTTP/1.1\r\nX-A: 1\r\nhost: other.test\r\nX-A: 2\r\nuser-agent: me\r\nCookie: s=1\r\nAccept: */*\r\nAccept-Encoding: ${net.ACCEPT_ENCODING}\r\nConnection: close\r\n\r\n"
+    let plain = out("POST", "http://a.test:81/x", [])
+    let defaults = net.full_headers(plain, http.parse_url(plain.url)?, 0, .None)
+    assert defaults[0] == core.Pair.of("Host", "a.test:81")
+    assert core.find_pair(defaults, "content-length") == .Some("0")
+}
+
+test "a header can't smuggle in another line" {
+    for bad in [core.Pair.of("A", "x\r\nB: y"), core.Pair.of("A b", "x"), core.Pair.of("", "x")] {
+        assert try { let _ = net.write_head("GET", "/", [bad.clone()])?; false } catch { e => e.kind == .BadRequest }
+    }
+}
+
+test "reply heads are read, untidy ones too" {
+    let raw = "HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\nset-cookie: a=1\r\nSet-Cookie:b=2 \r\nX-Long: one\r\n two\r\n\r\nhello"
+    let end = net.head_end(raw)
+    assert end == .Some(raw.len() - 5)
+    let h = net.parse_head(raw[..raw.len() - 5], "GET")?
+    assert h.status == 404 && h.reason == "Not Found" && h.framing == .Length(5)
+    assert h.headers.len() == 4 && h.headers[2].value == "b=2" && h.headers[3].value == "one two"
+    assert net.parse_head("HTTP/1.0 200\nA: b\n\n", "GET")?.framing == .UntilClose
+    assert net.parse_head("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", "HEAD")?.framing == .Empty
+    assert try { let _ = net.parse_head("SSH-2.0-OpenSSH\r\n\r\n", "GET")?; false } catch { e => e.kind == .BadReply }
+}
+
+test "chunked bodies come apart however they are split" {
+    let raw = "4\r\nWiki\r\n6;x=y\r\npedia \r\nB\r\nin \r\nchunks\r\n0\r\nT: 1\r\n\r\n"
+    for size in 1..raw.len() {
+        let d = net.Dechunker {}
+        let got = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < raw.len() {
+            let to = std.num.min(at + size, raw.len())
+            d.feed(raw[at..to], mut got)?
+            at = to
+        }
+        assert d.is_done() && got.to_str()? == "Wikipedia in \r\nchunks"
+    }
+    let d = net.Dechunker {}
+    let got = std.bytes.Bytes.new()
+    assert try { d.feed("zz\r\n", mut got)?; false } catch { e => e.kind == .BadReply }
+}
+
+test "a body that won't decompress is shown as sent" {
+    let got = net.decompress("gzip", std.bytes.of_str("not gzip"), 1000)
+    assert got.0 == std.bytes.of_str("not gzip") && got.1.contains("gzip")
+    assert net.decompress("identity", std.bytes.of_str("x"), 1000).1.is_empty()
+}
+
+test "redirects change method and drop credentials when they should" {
+    let head = net.parse_head("HTTP/1.1 302 Found\r\nLocation: ../b?x=1\r\n\r\n", "POST")?
+    let from = out("POST", "https://a.test/one/two", [core.Pair.of("Authorization", "k"), core.Pair.of("Content-Type", "text/plain")])
+    let next = net.redirect_target(head, from.url) ?? ""
+    assert next == "https://a.test/b?x=1"
+    let same = net.redirected(from, 302, next)
+    assert same.method == "GET" && same.headers == [core.Pair.of("Authorization", "k")]
+    assert net.redirected(from, 307, next).method == "POST"
+    assert net.redirected(from, 302, "https://b.test/").headers.is_empty()
+}

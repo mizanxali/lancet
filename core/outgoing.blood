@@ -267,8 +267,7 @@ const TYPES: [(str, str); 18] = [
 ]
 
 pub fn content_type_for(path: str) -> str {
-    for t in TYPES {
-        if path.len() >= t.0.len() && core.eq_ignore_case(path[path.len() - t.0.len()..], t.0) { return t.1.clone() }
-    }
+    let name = std.text.ascii_lower_str(path)
+    for t in TYPES { if name.ends_with(t.0) { return t.1.clone() } }
     "application/octet-stream"
 }
